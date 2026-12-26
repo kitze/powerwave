@@ -165,7 +165,7 @@ public struct ChannelStripView: View {
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(channel.mutedStream ? Theme.danger : Theme.metadata)
                     .frame(width: 44)
-                    .help("Stream output level — sent to VoxCore Stream for OBS / Castroom")
+                    .help("Stream output level — sent to PowerWave Stream for OBS / Zoom / Discord")
             }
 
             // Dual Faders + Center 32-seg Stereo LED Meter
@@ -364,7 +364,7 @@ public struct ChannelStripView: View {
                         .background(Theme.controlSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
                 .buttonStyle(.plain)
-                .help("MicFX send routing — level sent to the VoxCore MicFX virtual microphone")
+                .help("MicFX send routing — level sent to the PowerWave MicFX virtual microphone")
                 .popover(isPresented: $showRoutingPopover, arrowEdge: .bottom) {
                     micFXRoutingPopover
                 }
@@ -390,7 +390,7 @@ public struct ChannelStripView: View {
             HStack {
                 Image(systemName: "waveform.badge.mic")
                     .foregroundColor(Theme.text1)
-                Text("VoxCore MicFX Send")
+                Text("PowerWave MicFX Send")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundColor(Theme.text0)
                 Spacer()
@@ -403,7 +403,7 @@ public struct ChannelStripView: View {
                         .foregroundColor(channel.mutedMicFX ? Theme.danger : Theme.text1)
                 }
                 .buttonStyle(.plain)
-                .help(channel.mutedMicFX ? "Unmute send to VoxCore MicFX" : "Mute send to VoxCore MicFX")
+                .help(channel.mutedMicFX ? "Unmute send to PowerWave MicFX" : "Mute send to PowerWave MicFX")
             }
 
             StudioSliderRow(

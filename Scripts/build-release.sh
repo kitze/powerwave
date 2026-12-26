@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build, Developer-ID sign, notarize, staple, and Sparkle-sign VoxCore.app (and bundled VoxCoreAudio.driver)
+# Build, Developer-ID sign, notarize, staple, and Sparkle-sign PowerWave.app (and bundled PowerWaveAudio.driver)
 # on Apple Silicon Mac Studio for ReleaseFlow auto-updates.
 #
 # Usage:
@@ -34,26 +34,31 @@ version="${version#v}"
 export PATH="/opt/homebrew/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
 
 if [ "$is_dev" = 1 ]; then
-    app_name="VoxCore Dev"
-    bundle_id="com.kitze.voxcore.dev"
+    app_name="PowerWave Dev"
+    bundle_id="io.kitze.powerwave.dev"
     feed_url=""
     sparkle_pub=""
     skip_notarize=1
 else
-    app_name="VoxCore"
-    bundle_id="com.kitze.voxcore"
-    feed_url="${SPARKLE_FEED_URL:-https://releaseflow.net/kitze/voxcore/sparkle/appcast.xml}"
-    if [ -f "$root/Scripts/voxcore-sparkle-public-ed-key.txt" ]; then
+    app_name="PowerWave"
+    bundle_id="io.kitze.powerwave"
+    feed_url="${SPARKLE_FEED_URL:-https://releaseflow.net/kitze/powerwave/sparkle/appcast.xml}"
+    if [ -f "$root/Scripts/powerwave-sparkle-public-ed-key.txt" ]; then
+        sparkle_pub="$(grep -v '^#' "$root/Scripts/powerwave-sparkle-public-ed-key.txt" | tr -d '[:space:]')"
+    elif [ -f "$root/Scripts/voxcore-sparkle-public-ed-key.txt" ]; then
         sparkle_pub="$(grep -v '^#' "$root/Scripts/voxcore-sparkle-public-ed-key.txt" | tr -d '[:space:]')"
     else
         sparkle_pub=""
     fi
 fi
 
-sparkle_priv="${SPARKLE_PRIVATE_KEY_FILE:-$HOME/.config/voxcore-release/voxcore-sparkle-ed-private.key}"
+sparkle_priv="${SPARKLE_PRIVATE_KEY_FILE:-$HOME/.config/powerwave-release/powerwave-sparkle-ed-private.key}"
+if [ ! -f "$sparkle_priv" ] && [ -f "$HOME/.config/voxcore-release/voxcore-sparkle-ed-private.key" ]; then
+    sparkle_priv="$HOME/.config/voxcore-release/voxcore-sparkle-ed-private.key"
+fi
 notary_env="${NOTARY_ENV_FILE:-$HOME/.config/pip-ios-release/env}"
 sparkle_bin_dir="${SPARKLE_BIN_DIR:-$HOME/agent-work/cache/riff/Sparkle-2.11.0/bin}"
-scratch_dir="${VOXCORE_BUILD_DIR:-$root/.build}"
+scratch_dir="${POWERWAVE_BUILD_DIR:-${VOXCORE_BUILD_DIR:-$root/.build}}"
 
 identity="${CODE_SIGN_IDENTITY:-}"
 keychain="${CODE_SIGN_KEYCHAIN:-}"
@@ -73,10 +78,10 @@ done
 rm -rf "$out"
 app="$out/${app_name}.app"
 work="$out/work"
-drv_dir="$work/VoxCoreAudio.driver"
+drv_dir="$work/PowerWaveAudio.driver"
 mkdir -p "$work" "$drv_dir/Contents/MacOS" "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Frameworks"
 
-echo "build-release: compiling CoreAudio HAL driver (VoxCoreAudio.driver $version)..."
+echo "build-release: compiling CoreAudio HAL driver (PowerWaveAudio.driver $version)..."
 cp "$root/driver/Info.plist" "$drv_dir/Contents/Info.plist"
 python3 - "$drv_dir/Contents/Info.plist" "$version" <<'PY'
 import plistlib, sys
@@ -93,18 +98,17 @@ clang -O3 -std=c11 -Wall -Wextra -dynamiclib \
     -arch arm64 \
     -framework CoreFoundation \
     -framework CoreAudio \
-    -o "$drv_dir/Contents/MacOS/VoxCoreAudio" \
+    -o "$drv_dir/Contents/MacOS/PowerWaveAudio" \
     "$root/driver/VoxCoreAudioDriver.c"
 
 echo "build-release: building arm64 release binaries ($app_name $version)..."
-swift build -c release --arch arm64 --scratch-path "$scratch_dir" --product VoxCore
-swift build -c release --arch arm64 --scratch-path "$scratch_dir" --product voxcore-mcp
+swift build -c release --arch arm64 --scratch-path "$scratch_dir" --product PowerWave
+swift build -c release --arch arm64 --scratch-path "$scratch_dir" --product powerwave-mcp
 
 bin_dir="$(swift build -c release --arch arm64 --scratch-path "$scratch_dir" --show-bin-path)"
-[ -x "$bin_dir/VoxCore" ] || die "missing built VoxCore binary at $bin_dir/VoxCore"
-[ -x "$bin_dir/voxcore-mcp" ] || die "missing built voxcore-mcp binary at $bin_dir/voxcore-mcp"
+[ -x "$bin_dir/PowerWave" ] || die "missing built PowerWave binary at $bin_dir/PowerWave"
+[ -x "$bin_dir/powerwave-mcp" ] || die "missing built powerwave-mcp binary at $bin_dir/powerwave-mcp"
 
-# Locate Sparkle.framework built by SwiftPM (must be macOS framework with Versions/B/Sparkle)
 sparkle_fw="$(find "$bin_dir" "$scratch_dir/artifacts" -maxdepth 6 -name "Sparkle.framework" -type d 2>/dev/null | grep -E "macos-arm64|Release|release|Sparkle.framework$" | while read -r cand; do
     [ -e "$cand/Versions/B/Sparkle" ] && echo "$cand" && break
 done || true)"
@@ -113,22 +117,19 @@ if [ -z "$sparkle_fw" ] && [ -d "$HOME/agent-work/cache/riff/Sparkle-2.11.0/Spar
 fi
 [ -n "$sparkle_fw" ] && [ -d "$sparkle_fw" ] || die "could not locate Sparkle.framework"
 
-cp "$bin_dir/VoxCore" "$app/Contents/MacOS/VoxCore"
-cp "$bin_dir/voxcore-mcp" "$app/Contents/MacOS/voxcore-mcp"
+cp "$bin_dir/PowerWave" "$app/Contents/MacOS/PowerWave"
+cp "$bin_dir/powerwave-mcp" "$app/Contents/MacOS/powerwave-mcp"
 ditto "$sparkle_fw" "$app/Contents/Frameworks/Sparkle.framework"
-ditto "$drv_dir" "$app/Contents/Resources/VoxCoreAudio.driver"
+ditto "$drv_dir" "$app/Contents/Resources/PowerWaveAudio.driver"
 
-# Bundle SwiftPM resources (20-mic studio gallery images)
 resource_bundle="$bin_dir/VoxCore_VoxCoreCore.bundle"
 [ -d "$resource_bundle" ] || die "missing SwiftPM resource bundle at $resource_bundle"
 ditto "$resource_bundle" "$app/Contents/Resources/VoxCore_VoxCoreCore.bundle"
 
-# Bundle Freedeck .sdPlugin copy inside app resources
 if [ -d "$root/freedeck-plugin/com.kitze.voxcore.sdPlugin" ]; then
     ditto "$root/freedeck-plugin/com.kitze.voxcore.sdPlugin" "$app/Contents/Resources/com.kitze.voxcore.sdPlugin"
 fi
 
-# Build AppIcon.icns if Assets/app-icon.png exists
 if [ -f "$root/Assets/app-icon.png" ]; then
     command -v iconutil >/dev/null || die "missing tool: iconutil"
     command -v sips >/dev/null || die "missing tool: sips"
@@ -154,7 +155,7 @@ app, version, bundle_id, app_name, feed_url, sparkle_pub, source_commit, is_dev 
 
 plist = {
     "CFBundleDevelopmentRegion": "en",
-    "CFBundleExecutable": "VoxCore",
+    "CFBundleExecutable": "PowerWave",
     "CFBundleIdentifier": bundle_id,
     "CFBundleInfoDictionaryVersion": "6.0",
     "CFBundleName": app_name,
@@ -165,9 +166,9 @@ plist = {
     "LSMinimumSystemVersion": "15.0",
     "LSArchitecturePriority": ["arm64"],
     "NSHighResolutionCapable": True,
-    "NSMicrophoneUsageDescription": "VoxCore processes your microphone (Shure SM7B / Scarlett 4i4) in real time with low-latency studio DSP and Audio Units.",
-    "NSAudioCaptureUsageDescription": "VoxCore uses native macOS CoreAudio Process Taps to route per-app audio (Spotify, Freedeck, Chrome) into Monitor and Stream mixes.",
-    "NSAppleEventsUsageDescription": "VoxCore prompts for administrator access only when installing or updating the VoxCoreAudio HAL virtual audio driver.",
+    "NSMicrophoneUsageDescription": "PowerWave processes your microphone in real time with low-latency studio DSP and Audio Units.",
+    "NSAudioCaptureUsageDescription": "PowerWave uses native macOS CoreAudio Process Taps to route per-app audio into Monitor and Stream mixes.",
+    "NSAppleEventsUsageDescription": "PowerWave prompts for administrator access only when installing or updating the PowerWaveAudio HAL virtual audio driver.",
     "BuildCommit": source_commit,
 }
 if Path(app, "Contents/Resources/AppIcon.icns").exists():
@@ -187,15 +188,14 @@ if is_dev != "1" and feed_url:
 Path(app, "Contents/Info.plist").write_bytes(plistlib.dumps(plist))
 PY
 
-# Verify arm64 & clean dylib links on VoxCore and VoxCoreAudio
 python3 - "$app" <<'PY'
 import subprocess, sys
 from pathlib import Path
 
 targets = [
-    Path(sys.argv[1], "Contents/MacOS/VoxCore"),
-    Path(sys.argv[1], "Contents/MacOS/voxcore-mcp"),
-    Path(sys.argv[1], "Contents/Resources/VoxCoreAudio.driver/Contents/MacOS/VoxCoreAudio"),
+    Path(sys.argv[1], "Contents/MacOS/PowerWave"),
+    Path(sys.argv[1], "Contents/MacOS/powerwave-mcp"),
+    Path(sys.argv[1], "Contents/Resources/PowerWaveAudio.driver/Contents/MacOS/PowerWaveAudio"),
 ]
 for p in targets:
     archs = subprocess.check_output(["lipo", "-archs", str(p)], text=True).strip()
@@ -211,7 +211,7 @@ for p in targets:
 print("build-release: verified arm64 and clean dylib links")
 PY
 
-bundled_driver="$app/Contents/Resources/VoxCoreAudio.driver"
+bundled_driver="$app/Contents/Resources/PowerWaveAudio.driver"
 if [ "$ad_hoc" = 1 ]; then
     echo "build-release: ad-hoc signing driver and $app_name.app..."
     codesign --force --deep --sign - "$bundled_driver"
@@ -224,7 +224,7 @@ else
         sign_args+=(--keychain "$keychain")
     fi
 
-    echo "build-release: Developer-ID signing Sparkle, VoxCoreAudio.driver, and $app_name.app inside out..."
+    echo "build-release: Developer-ID signing Sparkle, PowerWaveAudio.driver, and $app_name.app inside out..."
     sparkle="$app/Contents/Frameworks/Sparkle.framework"
     if [ -d "$sparkle/Versions/B/XPCServices" ]; then
         for xpc in "$sparkle"/Versions/B/XPCServices/*.xpc; do
@@ -235,7 +235,7 @@ else
     [ -d "$sparkle/Versions/B/Updater.app" ] && codesign "${sign_args[@]}" "$sparkle/Versions/B/Updater.app"
     codesign "${sign_args[@]}" "$sparkle"
     codesign "${sign_args[@]}" "$bundled_driver"
-    codesign "${sign_args[@]}" "$app/Contents/MacOS/voxcore-mcp"
+    codesign "${sign_args[@]}" "$app/Contents/MacOS/powerwave-mcp"
     codesign "${sign_args[@]}" --entitlements "$root/Scripts/entitlements.plist" "$app"
     codesign --verify --deep --strict --verbose=2 "$bundled_driver"
     codesign --verify --deep --strict --verbose=2 "$app"
@@ -250,7 +250,7 @@ if [ "$is_dev" = 0 ] && [ "$ad_hoc" = 0 ] && [ "$skip_notarize" = 0 ] && [ -f "$
     set +a
     ASC_KEY_PATH="${ASC_KEY_PATH:-$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8}"
     [ -f "$ASC_KEY_PATH" ] || die "missing App Store Connect .p8 key at $ASC_KEY_PATH"
-    notary_zip="$work/VoxCore-notary.zip"
+    notary_zip="$work/PowerWave-notary.zip"
     notary_json="$work/notary-app.json"
     ditto -c -k --keepParent "$app" "$notary_zip"
     xcrun notarytool submit "$notary_zip" \
@@ -274,8 +274,8 @@ else
     echo "build-release: skipping notarization (dev=$is_dev, ad_hoc=$ad_hoc, skip=$skip_notarize)"
 fi
 
-artifact_base="VoxCore"
-[ "$is_dev" = 1 ] && artifact_base="VoxCore-Dev"
+artifact_base="PowerWave"
+[ "$is_dev" = 1 ] && artifact_base="PowerWave-Dev"
 zip_name="${artifact_base}-${version}-mac-arm64.zip"
 dmg_name="${artifact_base}-${version}-mac-arm64.dmg"
 zip="$out/$zip_name"
@@ -341,4 +341,4 @@ fi
 
 printf 'version=%s\ndev=%s\napp=%s\nzip=%s\nzip_sig=%s\nzip_sha256=%s\ndmg=%s\ndmg_sha256=%s\nchecksums=%s\nnotarized=%s\ncommit=%s\n' \
     "$version" "$is_dev" "$app" "$zip" "$zip_sig" "${zip}.sha256" "$dmg" "${dmg}.sha256" "$out/SHA256SUMS" "$notarized" "$source_commit" \
-    | tee "$out/voxcore.env"
+    | tee "$out/powerwave.env"

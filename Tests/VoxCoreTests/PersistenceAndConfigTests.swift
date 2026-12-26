@@ -46,10 +46,10 @@ final class PersistenceAndConfigTests: XCTestCase {
     }
 
     func testDevAndStableStorageSeparationAndImport() throws {
-        let stableDir = VoxCoreStorage.appSupportDirectory(bundleIdentifier: "com.kitze.voxcore", envOverride: nil)
-        let devDir = VoxCoreStorage.appSupportDirectory(bundleIdentifier: "com.kitze.voxcore.dev", envOverride: nil)
-        XCTAssertEqual(stableDir.lastPathComponent, "VoxCore")
-        XCTAssertEqual(devDir.lastPathComponent, "VoxCore Dev")
+        let stableDir = VoxCoreStorage.appSupportDirectory(bundleIdentifier: "io.kitze.powerwave", envOverride: nil)
+        let devDir = VoxCoreStorage.appSupportDirectory(bundleIdentifier: "io.kitze.powerwave.dev", envOverride: nil)
+        XCTAssertEqual(stableDir.lastPathComponent, "PowerWave")
+        XCTAssertEqual(devDir.lastPathComponent, "PowerWave Dev")
 
         let tmp = FileManager.default.temporaryDirectory
             .appendingPathComponent("voxcore-storage-\(UUID().uuidString)", isDirectory: true)

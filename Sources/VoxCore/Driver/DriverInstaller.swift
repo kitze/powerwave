@@ -45,9 +45,9 @@ public enum DriverStatus: Equatable {
 }
 
 public enum DriverInstaller {
-    public static let installedDriverPath = "/Library/Audio/Plug-Ins/HAL/VoxCoreAudio.driver"
+    public static let installedDriverPath = "/Library/Audio/Plug-Ins/HAL/PowerWaveAudio.driver"
     public static let freedeckPluginPath = (NSHomeDirectory() as NSString)
-        .appendingPathComponent("Library/Application Support/Freedeck/Plugins/com.kitze.voxcore.sdPlugin")
+        .appendingPathComponent("Library/Application Support/Freedeck/Plugins/io.kitze.powerwave.sdPlugin")
 
     public static var isDriverInstalledOnDisk: Bool {
         FileManager.default.fileExists(atPath: installedDriverPath)
@@ -64,9 +64,9 @@ public enum DriverInstaller {
 
     public static func locateBundledDriver() -> String? {
         let candidates: [String] = [
-            Bundle.main.resourcePath.map { ($0 as NSString).appendingPathComponent("VoxCoreAudio.driver") },
-            Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("VoxCoreAudio.driver").path,
-            (FileManager.default.currentDirectoryPath as NSString).appendingPathComponent("build/VoxCoreAudio.driver")
+            Bundle.main.resourcePath.map { ($0 as NSString).appendingPathComponent("PowerWaveAudio.driver") },
+            Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("PowerWaveAudio.driver").path,
+            (FileManager.default.currentDirectoryPath as NSString).appendingPathComponent("build/PowerWaveAudio.driver")
         ].compactMap { $0 }
         return candidates.first { FileManager.default.fileExists(atPath: $0) }
     }
@@ -101,21 +101,21 @@ public enum DriverInstaller {
         return .upToDate(version: installedVer)
     }
 
-    /// Triggers native macOS admin prompt (Touch ID / password) to install VoxCoreAudio.driver
+    /// Triggers native macOS admin prompt (Touch ID / password) to install PowerWaveAudio.driver
     /// into /Library/Audio/Plug-Ins/HAL/ and restart coreaudiod cleanly.
     /// Preserves any existing valid Developer ID signature; only falls back to ad-hoc if unverified.
     public static func installDriverPrivileged() -> (ok: Bool, message: String) {
         guard let src = locateBundledDriver() else {
-            return (false, "VoxCoreAudio.driver bundle not found. Run Scripts/build-release.sh or Scripts/build-all.sh first.")
+            return (false, "PowerWaveAudio.driver bundle not found. Run Scripts/build-release.sh or Scripts/build-all.sh first.")
         }
         let escapedSrc = src.replacingOccurrences(of: "'", with: "'\\''")
         let shellCmd = """
         mkdir -p /Library/Audio/Plug-Ins/HAL && \
-        rm -rf /Library/Audio/Plug-Ins/HAL/VoxCoreAudio.driver && \
-        ditto '\(escapedSrc)' /Library/Audio/Plug-Ins/HAL/VoxCoreAudio.driver && \
-        chown -R root:wheel /Library/Audio/Plug-Ins/HAL/VoxCoreAudio.driver && \
-        chmod -R 755 /Library/Audio/Plug-Ins/HAL/VoxCoreAudio.driver && \
-        (codesign --verify --deep --strict /Library/Audio/Plug-Ins/HAL/VoxCoreAudio.driver || codesign --force --deep --sign - /Library/Audio/Plug-Ins/HAL/VoxCoreAudio.driver) && \
+        rm -rf /Library/Audio/Plug-Ins/HAL/PowerWaveAudio.driver && \
+        ditto '\(escapedSrc)' /Library/Audio/Plug-Ins/HAL/PowerWaveAudio.driver && \
+        chown -R root:wheel /Library/Audio/Plug-Ins/HAL/PowerWaveAudio.driver && \
+        chmod -R 755 /Library/Audio/Plug-Ins/HAL/PowerWaveAudio.driver && \
+        (codesign --verify --deep --strict /Library/Audio/Plug-Ins/HAL/PowerWaveAudio.driver || codesign --force --deep --sign - /Library/Audio/Plug-Ins/HAL/PowerWaveAudio.driver) && \
         killall -9 coreaudiod
         """
         let scriptSrc = "do shell script \"\(shellCmd.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\""))\" with administrator privileges"
@@ -128,17 +128,17 @@ public enum DriverInstaller {
             let msg = (err[NSAppleScript.errorMessage] as? String) ?? "Cancelled or failed"
             return (false, msg)
         }
-        return (true, "VoxCoreAudio.driver installed and coreaudiod restarted. VoxCore MicFX & VoxCore Stream are live.")
+        return (true, "PowerWaveAudio.driver installed and coreaudiod restarted. PowerWave MicFX & PowerWave Stream are live.")
     }
 
     public static func uninstallDriverPrivileged() -> (ok: Bool, message: String) {
-        let shellCmd = "rm -rf /Library/Audio/Plug-Ins/HAL/VoxCoreAudio.driver && killall -9 coreaudiod"
+        let shellCmd = "rm -rf /Library/Audio/Plug-Ins/HAL/PowerWaveAudio.driver && killall -9 coreaudiod"
         let scriptSrc = "do shell script \"\(shellCmd)\" with administrator privileges"
         var errInfo: NSDictionary?
         _ = NSAppleScript(source: scriptSrc)?.executeAndReturnError(&errInfo)
         if let err = errInfo {
             return (false, (err[NSAppleScript.errorMessage] as? String) ?? "Failed")
         }
-        return (true, "VoxCoreAudio.driver removed and coreaudiod restarted.")
+        return (true, "PowerWaveAudio.driver removed and coreaudiod restarted.")
     }
 }

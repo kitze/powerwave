@@ -389,7 +389,7 @@ final class MCPServerTests: XCTestCase {
         ])
         XCTAssertEqual(initHTTP.statusCode, 200)
         let initJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: initData) as? [String: Any])
-        XCTAssertEqual(((initJSON["result"] as? [String: Any])?["serverInfo"] as? [String: Any])?["name"] as? String, "voxcore")
+        XCTAssertEqual(((initJSON["result"] as? [String: Any])?["serverInfo"] as? [String: Any])?["name"] as? String, "powerwave")
 
         let (notifData, notifHTTP) = try await authedPOST(path: "/mcp", json: [
             "jsonrpc": "2.0", "method": "notifications/initialized"

@@ -304,7 +304,7 @@ public struct OnboardingWizardView: View {
                             Text(primaryMic?.name ?? "Select Input")
                                 .font(.system(size: 22, weight: .bold))
                                 .foregroundColor(Theme.text0)
-                            Text("Choose your input device below, or pick your audio interface from the gallery so VoxCore tailors your signal path.")
+                            Text("Choose your input device below, or pick your audio interface from the gallery so PowerWave tailors your signal path.")
                                 .font(.system(size: 12))
                                 .foregroundColor(Theme.text1)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -685,8 +685,8 @@ public struct OnboardingWizardView: View {
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundColor(Theme.text0)
                     Text(ui.driverActionMessage ?? (driverOK
-                        ? "VoxCore MicFX & VoxCore Stream are live in CoreAudio."
-                        : "Install VoxCoreAudio.driver to route processed mic & app mixes to OBS, Zoom, or Castroom."))
+                        ? "PowerWave MicFX & PowerWave Stream are live in CoreAudio."
+                        : "Install PowerWaveAudio.driver to route processed mic & app mixes to OBS, Zoom, or Discord."))
                         .font(.system(size: 10.5))
                         .foregroundColor(ui.driverActionFailed ? Theme.danger : Theme.text1)
                         .lineLimit(2)

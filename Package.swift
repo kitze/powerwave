@@ -8,8 +8,8 @@ let package = Package(
     ],
     products: [
         .library(name: "VoxCoreCore", targets: ["VoxCoreCore"]),
-        .executable(name: "VoxCore", targets: ["VoxCoreApp"]),
-        .executable(name: "voxcore-mcp", targets: ["VoxCoreMCP"])
+        .executable(name: "PowerWave", targets: ["VoxCoreApp"]),
+        .executable(name: "powerwave-mcp", targets: ["VoxCoreMCP"])
     ],
     dependencies: [
         .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.7.0")

@@ -1,0 +1,2 @@
+# Sparkle 2 Ed25519 public key for PowerWave (private key stored on Mac Studio at ~/.config/powerwave-release/powerwave-sparkle-ed-private.key)
+9Q7ByTsS6sUlayd94mReCihTyjiGOdvZIw4RoDzvLnI=

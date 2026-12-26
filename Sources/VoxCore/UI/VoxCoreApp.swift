@@ -141,6 +141,10 @@ public final class AppState: ObservableObject {
     @Published public var addAppPreselectedBundleIDs: [String] = []
     @Published public var addAppPreselectedGroupName: String = ""
     @Published public var addAppExcludedBundleIDs: Set<String> = []
+    @Published public var addAppOnlyWithIcons: Bool = false
+
+    public let isStudioPreview: Bool = CommandLine.arguments.contains("--studio-preview")
+        || ProcessInfo.processInfo.environment["POWERWAVE_STUDIO_PREVIEW"] == "1"
 
     // Voice Lab state & persistent history
     @Published public var isVoiceLabRecording: Bool = false
@@ -174,7 +178,7 @@ public final class AppState: ObservableObject {
     @Published public private(set) var mcpToken: String
     public var onCheckForUpdates: (() -> Void)?
     public var onSyncUpdaterPreferences: ((Bool, Bool, String) -> Void)?
-    private let engineQueue = DispatchQueue(label: "com.kitze.voxcore.engine.control", qos: .userInitiated)
+    private let engineQueue = DispatchQueue(label: "io.kitze.powerwave.engine.control", qos: .userInitiated)
     private let engineEnabled: Bool
     private var server: ControlServer
     private var meterTimer: Timer?
@@ -200,7 +204,7 @@ public final class AppState: ObservableObject {
         self.voiceLabStore = VoiceLabStore(directory: VoxCoreStorage.recordingsDirectory(baseDir: appSup))
         let tokenURL = VoxCoreStorage.mcpTokenURL(baseDir: appSup)
         self.mcpTokenURL = tokenURL
-        if let envToken = ProcessInfo.processInfo.environment["VOXCORE_MCP_TOKEN"]?
+        if let envToken = (ProcessInfo.processInfo.environment["POWERWAVE_MCP_TOKEN"] ?? ProcessInfo.processInfo.environment["VOXCORE_MCP_TOKEN"])?
             .trimmingCharacters(in: .whitespacesAndNewlines),
            !envToken.isEmpty {
             self.mcpToken = envToken
@@ -256,16 +260,104 @@ public final class AppState: ObservableObject {
             }
         }
 
+        if isStudioPreview {
+            applyStudioPreviewHardwareAndChannels()
+        }
+
         if startEngineAndServer {
-            ensureMicrophonePermission()
+            if !isStudioPreview {
+                ensureMicrophonePermission()
+            }
             startControlServer()
             startMeterLoop()
-            startEngine(forceRestart: true)
-            if !preferences.onboardingCompleted {
-                onboardingStep = 1
-                showOnboarding = true
+            if !isStudioPreview {
+                startEngine(forceRestart: true)
+                if !preferences.onboardingCompleted {
+                    onboardingStep = 1
+                    showOnboarding = true
+                }
             }
         }
+    }
+
+    private func applyStudioPreviewHardwareAndChannels() {
+        let previewDev = CoreAudioDeviceInfo(
+            objectID: 99901,
+            uid: "AppleUSBAudioEngine:Focusrite:Scarlett 4i4 USB:STUDIO01:1,2",
+            name: "Scarlett 4i4 USB",
+            manufacturer: "Focusrite",
+            inputChannels: 4,
+            outputChannels: 4,
+            sampleRate: 48000,
+            isVirtual: false
+        )
+        inputDevices.removeAll { $0.uid == previewDev.uid }
+        inputDevices.insert(previewDev, at: 0)
+        outputDevices.removeAll { $0.uid == previewDev.uid }
+        outputDevices.insert(previewDev, at: 0)
+        monitorOutputUID = previewDev.uid
+        sampleRate = 48000
+        bufferFrames = 64
+        driverLoaded = true
+        driverStatus = .upToDate(version: DriverBundleVersion(shortVersion: VoxCoreStorage.appVersion, buildVersion: VoxCoreStorage.appVersion))
+        preferences.onboardingCompleted = true
+        showOnboarding = false
+
+        let crisp = SM7BPresets.all[1]
+        activePresetName = crisp.name
+
+        var mic = ChannelModel(
+            id: "mic-1",
+            name: "SM7B Mic",
+            kind: .hardwareInput(deviceUID: previewDev.uid, inputMode: .monoCh1),
+            sfSymbol: "mic.fill",
+            accentHex: "#78B6FF",
+            micProfileID: "shure-sm7b",
+            interfaceProfileID: "focusrite-scarlett-4i4-3rd"
+        )
+        mic.dsp = crisp.dsp
+        mic.voiceIsolationEnabled = true
+        mic.voiceIsolationStrength = 0.896
+        mic.monitorTapMode = .dspOnly
+        mic.monitorVolume = 1.0
+        mic.mutedMonitor = false
+        mic.streamVolume = 1.0
+        mic.micFXVolume = 1.0
+        mic.linkMonitorStream = false
+
+        var freedeck = ChannelModel(
+            id: "app-freedeck",
+            name: "Freedeck",
+            kind: .singleAppTap(bundleID: "com.kitze.freedeck", appName: "Freedeck"),
+            sfSymbol: "square.grid.2x2.fill",
+            accentHex: "#78B6FF"
+        )
+        freedeck.monitorVolume = 0.55
+        freedeck.streamVolume = 0.55
+        freedeck.micFXVolume = 0.0
+        freedeck.mutedMicFX = true
+        freedeck.linkMonitorStream = false
+        freedeck.dsp.bypassAll = true
+
+        var music = ChannelModel(
+            id: "app-music",
+            name: "Apple Music",
+            kind: .singleAppTap(bundleID: "com.apple.Music", appName: "Apple Music"),
+            sfSymbol: "music.note",
+            accentHex: "#78B6FF"
+        )
+        music.monitorVolume = 0.48
+        music.streamVolume = 0.48
+        music.micFXVolume = 0.0
+        music.mutedMicFX = true
+        music.linkMonitorStream = true
+        music.linkOffsetDb = 0.0
+        music.dsp.bypassAll = true
+
+        channels = [mic, freedeck, music]
+        selectedChannelID = mic.id
+        channelErrors = [:]
+        refreshDisplayedLatency()
     }
 
     public func setSampleRate(_ rate: Double) {
@@ -1477,11 +1569,15 @@ public final class AppState: ObservableObject {
                 guard let self = self else { return }
                 let hasVisibleWindow = NSApp.windows.contains { $0.isVisible && !$0.isMiniaturized && $0.frame.width > 200 }
                 if hasVisibleWindow {
-                    let snap = self.engine.readAllMeters()
-                    self.meters.channelMeters = snap.channels
-                    self.meters.busMeters = snap.buses
-                    self.meters.cpuLoadPercent = self.engine.cpuLoadPercent
-                    self.meters.xrunCount = self.engine.xrunCount
+                    if self.isStudioPreview {
+                        self.populateStudioPreviewMeters()
+                    } else {
+                        let snap = self.engine.readAllMeters()
+                        self.meters.channelMeters = snap.channels
+                        self.meters.busMeters = snap.buses
+                        self.meters.cpuLoadPercent = self.engine.cpuLoadPercent
+                        self.meters.xrunCount = self.engine.xrunCount
+                    }
                 }
                 if self.wsClientsCount != self.server.connectedClients {
                     self.wsClientsCount = self.server.connectedClients
@@ -1513,6 +1609,56 @@ public final class AppState: ObservableObject {
                 }
             }
         }
+    }
+
+    // MARK: - Studio Preview Live Telemetry (opt-in --studio-preview only)
+    private func populateStudioPreviewMeters() {
+        var micM = MeterData()
+        micM.inputPeakL = -18.4
+        micM.inputPeakR = -18.4
+        micM.outputPeakL = -12.2
+        micM.outputPeakR = -12.2
+        micM.rmsL = -21.5
+        micM.rmsR = -21.5
+        micM.lufs = -18.2
+        micM.gateGR = 4.2
+        micM.compGR = 3.4
+        micM.deesserGR = 1.6
+        micM.limiterGR = 0.8
+        let bins = Int(VOX_SPECTRUM_BINS)
+        let t = Date().timeIntervalSinceReferenceDate
+        let pulse = Float(sin(t * 2.4) * 2.0)
+        var spec = [Float](repeating: -82, count: bins)
+        for i in 0..<bins {
+            let f = Float(i) / Float(max(1, bins - 1))
+            let lowBody = expf(-powf((f - 0.22) / 0.14, 2)) * 46.0
+            let midFormant = expf(-powf((f - 0.50) / 0.18, 2)) * 42.0
+            let air = expf(-powf((f - 0.78) / 0.16, 2)) * 28.0
+            let ripple = Float(sin(t * 3.1 + Double(i) * 0.45) * 2.2)
+            spec[i] = max(-86, min(-14, -74.0 + lowBody + midFormant + air + pulse + ripple))
+        }
+        micM.spectrum = spec
+
+        var appM = MeterData()
+        appM.inputPeakL = -28.0
+        appM.inputPeakR = -27.2
+        appM.outputPeakL = -30.5
+        appM.outputPeakR = -29.8
+        appM.rmsL = -34.0
+        appM.rmsR = -33.4
+
+        var chMap: [String: MeterData] = ["mic-1": micM]
+        for ch in channels where !ch.kind.isHardware {
+            chMap[ch.id] = (ch.id == "app-music") ? appM : MeterData()
+        }
+        meters.channelMeters = chMap
+        meters.busMeters = [
+            .monitor: micM,
+            .stream: micM,
+            .micFX: micM
+        ]
+        meters.cpuLoadPercent = 0.13
+        meters.xrunCount = 0
     }
 
     // MARK: - Persistence
@@ -1623,7 +1769,7 @@ public final class AppState: ObservableObject {
         server.onGetMCPInfo = { [weak self] in
             let port = self?.apiPort ?? VoxCoreStorage.defaultControlPort
             return [
-                "name": "voxcore",
+                "name": "powerwave",
                 "version": VoxCoreStorage.appVersion,
                 "protocol": "mcp-streamable-http",
                 "endpoint": "http://127.0.0.1:\(port)/mcp",
@@ -1694,7 +1840,7 @@ public final class AppState: ObservableObject {
         let liveMeters = engine.readAllMeters()
         let statuses = engine.channelRuntimeStatuses()
         return [
-            "app": "VoxCore",
+            "app": "PowerWave",
             "version": VoxCoreStorage.appVersion,
             "buildCommit": VoxCoreStorage.gitCommit,
             "isDevBuild": VoxCoreStorage.isDevBuild,
@@ -1967,6 +2113,7 @@ public final class AppState: ObservableObject {
                 addAppPreselectedBundleIDs = []
                 addAppPreselectedGroupName = ""
                 addAppExcludedBundleIDs = []
+                addAppOnlyWithIcons = false
             } else {
                 if let ids = payload["bundleIds"] as? [String] {
                     addAppPreselectedBundleIDs = ids
@@ -1976,6 +2123,9 @@ public final class AppState: ObservableObject {
                 }
                 if let excl = payload["excludeBundleIds"] as? [String] {
                     addAppExcludedBundleIDs = Set(excl.map { $0.lowercased() })
+                }
+                if let only = payload["onlyWithIcons"] as? Bool {
+                    addAppOnlyWithIcons = only
                 }
             }
             if let step = payload["step"] as? Int {
@@ -2000,6 +2150,7 @@ public final class AppState: ObservableObject {
                     addAppPreselectedBundleIDs = []
                     addAppPreselectedGroupName = ""
                     addAppExcludedBundleIDs = []
+                    addAppOnlyWithIcons = false
                 } else {
                     if let ids = payload["bundleIds"] as? [String] {
                         addAppPreselectedBundleIDs = ids
@@ -2009,6 +2160,9 @@ public final class AppState: ObservableObject {
                     }
                     if let excl = payload["excludeBundleIds"] as? [String] {
                         addAppExcludedBundleIDs = Set(excl.map { $0.lowercased() })
+                    }
+                    if let only = payload["onlyWithIcons"] as? Bool {
+                        addAppOnlyWithIcons = only
                     }
                 }
                 if sheet == "settings", let tabStr = payload["tab"] as? String, let tab = SettingsTab.from(actionKey: tabStr) {
@@ -2073,9 +2227,9 @@ public struct MainConsoleView: View {
         case .updateAvailable(let inst, let bundled):
             return "Driver update available (v\(inst.display) → v\(bundled.display)) — open Settings"
         case .notInstalled:
-            return "VoxCoreAudio driver not installed — open Settings"
+            return "PowerWaveAudio driver not installed — open Settings"
         case .installedNotLoaded:
-            return "VoxCoreAudio driver needs reload — open Settings"
+            return "PowerWaveAudio driver needs reload — open Settings"
         case .upToDate:
             return "Settings"
         }
@@ -2153,7 +2307,7 @@ public struct MainConsoleView: View {
                     Image(systemName: "waveform.circle.fill")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundColor(Theme.accent)
-                    Text("VoxCore")
+                    Text("PowerWave")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundColor(Theme.text0)
                     if VoxCoreStorage.isDevBuild {
@@ -2367,7 +2521,7 @@ public struct MainConsoleView: View {
                 subtitle: monName,
                 icon: "headphones",
                 accent: Theme.accent,
-                active: state.engine.isMonitorRunning,
+                active: state.isStudioPreview || state.engine.isMonitorRunning,
                 bus: .monitor,
                 volume: $state.monitorMasterVolume,
                 muted: $state.monitorMasterMuted,
@@ -2382,7 +2536,7 @@ public struct MainConsoleView: View {
 
             MasterBusFooterCell(
                 title: "Stream",
-                subtitle: state.driverLoaded ? "VoxCore Stream" : "Driver Offline",
+                subtitle: state.driverLoaded ? "PowerWave Stream" : "Driver Offline",
                 icon: "dot.radiowaves.left.and.right",
                 accent: Theme.metadata,
                 active: state.driverLoaded,
@@ -2397,7 +2551,7 @@ public struct MainConsoleView: View {
 
             MasterBusFooterCell(
                 title: "MicFX",
-                subtitle: state.driverLoaded ? "VoxCore MicFX" : "Driver Offline",
+                subtitle: state.driverLoaded ? "PowerWave MicFX" : "Driver Offline",
                 icon: "waveform.badge.mic",
                 accent: Theme.text1,
                 active: state.driverLoaded,

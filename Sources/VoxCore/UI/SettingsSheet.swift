@@ -89,7 +89,7 @@ public struct SettingsSheet: View {
         .onAppear {
             ui.portDraft = String(state.apiPort)
         }
-        .alert("Uninstall VoxCore Audio Driver?", isPresented: $ui.showUninstallConfirm) {
+        .alert("Uninstall PowerWave Audio Driver?", isPresented: $ui.showUninstallConfirm) {
             Button("Cancel", role: .cancel) {}
             Button("Uninstall", role: .destructive) {
                 let res = DriverInstaller.uninstallDriverPrivileged()
@@ -101,7 +101,7 @@ public struct SettingsSheet: View {
                 }
             }
         } message: {
-            Text("Removes /Library/Audio/Plug-Ins/HAL/VoxCoreAudio.driver and restarts coreaudiod.")
+            Text("Removes /Library/Audio/Plug-Ins/HAL/PowerWaveAudio.driver and restarts coreaudiod.")
         }
         .alert("Rotate MCP Bearer Token?", isPresented: $ui.showRotateTokenConfirm) {
             Button("Cancel", role: .cancel) {}
@@ -373,7 +373,7 @@ public struct SettingsSheet: View {
     @ViewBuilder
     private var driverTab: some View {
         Section {
-            LabeledContent("VoxCoreAudio.driver") {
+            LabeledContent("PowerWaveAudio.driver") {
                 HStack(spacing: 8) {
                     Text(driverVersionLine)
                         .font(Theme.mono11)
@@ -440,10 +440,10 @@ public struct SettingsSheet: View {
         }
 
         Section("Virtual Buses") {
-            LabeledContent("VoxCore MicFX") {
+            LabeledContent("PowerWave MicFX") {
                 busStatusBadge(connected: state.engine.isMicFXDriverConnected)
             }
-            LabeledContent("VoxCore Stream") {
+            LabeledContent("PowerWave Stream") {
                 busStatusBadge(connected: state.engine.isStreamDriverConnected)
             }
         }

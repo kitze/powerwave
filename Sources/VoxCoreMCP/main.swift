@@ -1,26 +1,27 @@
 import Foundation
 
-/// Stdio-to-HTTP MCP bridge for VoxCore (`voxcore-mcp`).
-/// Proxies newline-delimited JSON-RPC 2.0 MCP messages on stdin/stdout to VoxCore.app's local HTTP MCP server.
+/// Stdio-to-HTTP MCP bridge for PowerWave (`powerwave-mcp`).
+/// Proxies newline-delimited JSON-RPC 2.0 MCP messages on stdin/stdout to PowerWave.app's local HTTP MCP server.
 @main
 struct VoxCoreMCPBridge {
     private static func resolveTokenFileURL() -> URL {
         let env = ProcessInfo.processInfo.environment
-        if let explicitFile = env["VOXCORE_MCP_TOKEN_FILE"],
+        if let explicitFile = (env["POWERWAVE_MCP_TOKEN_FILE"] ?? env["VOXCORE_MCP_TOKEN_FILE"]),
            !explicitFile.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return URL(fileURLWithPath: explicitFile)
         }
-        if let dataDir = env["VOXCORE_DATA_DIR"],
+        if let dataDir = (env["POWERWAVE_DATA_DIR"] ?? env["VOXCORE_DATA_DIR"]),
            !dataDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return URL(fileURLWithPath: dataDir, isDirectory: true).appendingPathComponent("mcp-token")
         }
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        let folder = env["VOXCORE_DEV"] == "1" ? "VoxCore Dev" : "VoxCore"
+        let isDev = (env["POWERWAVE_DEV"] == "1" || env["VOXCORE_DEV"] == "1")
+        let folder = isDev ? "PowerWave Dev" : "PowerWave"
         return appSupport.appendingPathComponent(folder, isDirectory: true).appendingPathComponent("mcp-token")
     }
 
     private static func loadToken(tokenFileURL: URL) -> String? {
-        if let envToken = ProcessInfo.processInfo.environment["VOXCORE_MCP_TOKEN"]?
+        if let envToken = (ProcessInfo.processInfo.environment["POWERWAVE_MCP_TOKEN"] ?? ProcessInfo.processInfo.environment["VOXCORE_MCP_TOKEN"])?
             .trimmingCharacters(in: .whitespacesAndNewlines),
            !envToken.isEmpty {
             return envToken
@@ -52,8 +53,10 @@ struct VoxCoreMCPBridge {
     }
 
     static func main() async {
-        let defaultPort = ProcessInfo.processInfo.environment["VOXCORE_DEV"] == "1" ? "48956" : "48955"
-        let port = ProcessInfo.processInfo.environment["VOXCORE_PORT"] ?? defaultPort
+        let env = ProcessInfo.processInfo.environment
+        let isDev = (env["POWERWAVE_DEV"] == "1" || env["VOXCORE_DEV"] == "1")
+        let defaultPort = isDev ? "48956" : "48955"
+        let port = env["POWERWAVE_PORT"] ?? env["VOXCORE_PORT"] ?? defaultPort
         let endpoint = URL(string: "http://127.0.0.1:\(port)/mcp")!
         let tokenFileURL = resolveTokenFileURL()
         var currentToken = loadToken(tokenFileURL: tokenFileURL)
@@ -104,8 +107,8 @@ struct VoxCoreMCPBridge {
                     if http.statusCode < 200 || http.statusCode >= 300 {
                         let detail = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                         let msg = detail.isEmpty
-                            ? "VoxCore MCP HTTP \(http.statusCode) on 127.0.0.1:\(port)/mcp"
-                            : "VoxCore MCP HTTP \(http.statusCode) on 127.0.0.1:\(port)/mcp: \(detail)"
+                            ? "PowerWave MCP HTTP \(http.statusCode) on 127.0.0.1:\(port)/mcp"
+                            : "PowerWave MCP HTTP \(http.statusCode) on 127.0.0.1:\(port)/mcp: \(detail)"
                         writeJSONRPCError(forBody: body, code: -32000, message: msg)
                         continue
                     }
@@ -119,7 +122,7 @@ struct VoxCoreMCPBridge {
                 writeJSONRPCError(
                     forBody: body,
                     code: -32000,
-                    message: "VoxCore.app is not running on 127.0.0.1:\(port) (\(error.localizedDescription))"
+                    message: "PowerWave.app is not running on 127.0.0.1:\(port) (\(error.localizedDescription))"
                 )
             }
         }

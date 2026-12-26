@@ -1,6 +1,6 @@
 import Foundation
 
-/// Full-coverage Streamable HTTP JSON-RPC 2.0 MCP server for VoxCore (50 tools).
+/// Full-coverage Streamable HTTP JSON-RPC 2.0 MCP server for PowerWave (50 tools).
 /// Exposes every device, routing, monitor tap mode, C11 DSP, AU/VST3 plugin parameter,
 /// preset CRUD, Voice Lab take history, microphone/interface library, onboarding, preference, and HAL driver control live.
 public enum VoxCoreMCPServer {
@@ -64,7 +64,7 @@ public enum VoxCoreMCPServer {
                     "tools": ["listChanged": false]
                 ],
                 "serverInfo": [
-                    "name": "voxcore",
+                    "name": "powerwave",
                     "version": VoxCoreStorage.appVersion
                 ]
             ]
@@ -1282,7 +1282,7 @@ public enum VoxCoreMCPServer {
         let chID = prop("string", "Channel ID or name (defaults to primary hardware mic)")
         let tapModes = ["raw", "dspOnly", "lowLatencyPlugins", "full"]
         return [
-            tool("get_state", "Get full VoxCore state: channels, routing, monitor tap modes, masters, driver health, presets, and Voice Lab summary."),
+            tool("get_state", "Get full PowerWave state: channels, routing, monitor tap modes, masters, driver health, presets, and Voice Lab summary."),
             tool("get_meters", "Read live peak/RMS/LUFS/GR meters and buffer underrun/overrun counters.", properties: [
                 "includeSpectrum": prop("boolean", "Include 96-bin FFT spectrum array")
             ]),
@@ -1515,7 +1515,7 @@ public enum VoxCoreMCPServer {
             tool("get_preferences", "Read all app preferences (General, Updates, Audio, Driver, Integrations/MCP, Voice Lab defaults & retention)."),
             tool("set_preferences", "Update app preferences across General, Updates, Integrations, and Voice Lab.", properties: [
                 "launchAtLogin": prop("boolean", "Register/unregister login item"),
-                "showMenuBarIcon": prop("boolean", "Show VoxCore icon in macOS menu bar"),
+                "showMenuBarIcon": prop("boolean", "Show PowerWave icon in macOS menu bar"),
                 "keepAliveInMenuBar": prop("boolean", "Keep engine running in menu bar when window closes"),
                 "autoCheckUpdates": prop("boolean", "Automatic Sparkle update checks"),
                 "autoDownloadUpdates": prop("boolean", "Automatic background update downloads"),
@@ -1528,7 +1528,7 @@ public enum VoxCoreMCPServer {
                 "resetDspDefaults": prop("boolean", "Reset primary mic DSP to its default profile"),
                 "checkForUpdates": prop("boolean", "Trigger an update check with inline feed pre-flight")
             ]),
-            tool("manage_driver", "Check status, install/update, or uninstall the VoxCoreAudio HAL virtual audio driver.", properties: [
+            tool("manage_driver", "Check status, install/update, or uninstall the PowerWaveAudio HAL virtual audio driver.", properties: [
                 "action": prop("string", "Driver action", enumValues: ["status", "install", "update", "uninstall"])
             ], required: ["action"])
         ]

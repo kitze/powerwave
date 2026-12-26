@@ -177,12 +177,17 @@ public struct AddAppTapSheet: View {
 
     private func reloadApps() {
         let excluded = state.addAppExcludedBundleIDs
+        let onlyIcons = state.addAppOnlyWithIcons
         Task.detached(priority: .userInitiated) {
             let apps = CoreAudioDevices.runningAppsForTapping().filter {
                 !excluded.contains($0.bundleID.lowercased())
             }
             await MainActor.run {
-                ui.apps = apps
+                if onlyIcons {
+                    ui.apps = apps.filter { AppIconCache.shared.icon(forBundleID: $0.bundleID) != nil }
+                } else {
+                    ui.apps = apps
+                }
             }
         }
     }

@@ -71,7 +71,7 @@ public final class ProcessTapCapture {
         if #available(macOS 26.0, *) {
             // macOS 26+/27+ native bundleIDs tapping with automatic process restore!
             tapDesc = CATapDescription()
-            tapDesc.name = "VoxCore Tap (\(appName))"
+            tapDesc.name = "PowerWave Tap (\(appName))"
             tapDesc.bundleIDs = bundleIDs
             tapDesc.isMono = false
             tapDesc.isMixdown = true
@@ -86,7 +86,7 @@ public final class ProcessTapCapture {
                 return false
             }
             tapDesc = CATapDescription(stereoMixdownOfProcesses: procs)
-            tapDesc.name = "VoxCore Tap (\(appName))"
+            tapDesc.name = "PowerWave Tap (\(appName))"
             tapDesc.isPrivate = true
             tapDesc.muteBehavior = .mutedWhenTapped
         }
@@ -105,9 +105,9 @@ public final class ProcessTapCapture {
             return false
         }
 
-        let aggUID = "com.kitze.voxcore.tap.\(UUID().uuidString)"
+        let aggUID = "io.kitze.powerwave.tap.\(UUID().uuidString)"
         let aggDesc: [String: Any] = [
-            kAudioAggregateDeviceNameKey: "VoxCore Tap Aggregate (\(appName))",
+            kAudioAggregateDeviceNameKey: "PowerWave Tap Aggregate (\(appName))",
             kAudioAggregateDeviceUIDKey: aggUID,
             kAudioAggregateDeviceIsPrivateKey: true,
             kAudioAggregateDeviceIsStackedKey: false,

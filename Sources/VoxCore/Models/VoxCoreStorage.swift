@@ -4,33 +4,44 @@ import Darwin
 
 public enum VoxCoreStorage {
     public static var bundleIdentifier: String {
-        Bundle.main.bundleIdentifier ?? "com.kitze.voxcore"
+        Bundle.main.bundleIdentifier ?? "io.kitze.powerwave"
     }
 
     public static var isDevBuild: Bool {
-        bundleIdentifier.hasSuffix(".dev") || ProcessInfo.processInfo.environment["VOXCORE_DEV"] == "1"
+        let env = ProcessInfo.processInfo.environment
+        return bundleIdentifier.hasSuffix(".dev") || env["POWERWAVE_DEV"] == "1" || env["VOXCORE_DEV"] == "1"
     }
 
     public static var defaultControlPort: UInt16 {
         isDevBuild ? 48956 : 48955
     }
 
+    private static func cliArgumentValue(_ flag: String) -> String? {
+        let args = CommandLine.arguments
+        guard let idx = args.firstIndex(of: flag), idx + 1 < args.count else { return nil }
+        let val = args[idx + 1].trimmingCharacters(in: .whitespacesAndNewlines)
+        return val.isEmpty ? nil : val
+    }
+
     public static func appSupportDirectory(
         bundleIdentifier: String = VoxCoreStorage.bundleIdentifier,
-        envOverride: String? = ProcessInfo.processInfo.environment["VOXCORE_DATA_DIR"]
+        envOverride: String? = (ProcessInfo.processInfo.environment["POWERWAVE_DATA_DIR"] ?? ProcessInfo.processInfo.environment["VOXCORE_DATA_DIR"])
     ) -> URL {
         if let override = envOverride, !override.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return URL(fileURLWithPath: override, isDirectory: true)
         }
+        if let cliDir = cliArgumentValue("--data-dir") {
+            return URL(fileURLWithPath: cliDir, isDirectory: true)
+        }
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        let folder = bundleIdentifier.hasSuffix(".dev") ? "VoxCore Dev" : "VoxCore"
+        let folder = bundleIdentifier.hasSuffix(".dev") ? "PowerWave Dev" : "PowerWave"
         return base.appendingPathComponent(folder, isDirectory: true)
     }
 
     public static func stableConfigURL() -> URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         return base
-            .appendingPathComponent("VoxCore", isDirectory: true)
+            .appendingPathComponent("PowerWave", isDirectory: true)
             .appendingPathComponent("config.json")
     }
 
@@ -71,11 +82,11 @@ public enum VoxCoreStorage {
     }
 
     public static func voxcoreMCPCLIPath() -> String {
-        let localBin = (NSHomeDirectory() as NSString).appendingPathComponent(".local/bin/voxcore-mcp")
+        let localBin = (NSHomeDirectory() as NSString).appendingPathComponent(".local/bin/powerwave-mcp")
         if FileManager.default.isExecutableFile(atPath: localBin) {
             return localBin
         }
-        return Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/voxcore-mcp").path
+        return Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/powerwave-mcp").path
     }
 
     private static func writeFreshMCPToken(baseDir: URL) throws -> String {

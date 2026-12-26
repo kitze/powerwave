@@ -67,7 +67,7 @@ struct VoxCoreApplication: App {
     @StateObject private var updater = AppUpdater()
 
     private var windowTitle: String {
-        VoxCoreStorage.isDevBuild ? "VoxCore Dev" : "VoxCore"
+        VoxCoreStorage.isDevBuild ? "PowerWave Dev" : "PowerWave"
     }
 
     private func showMainConsole() {

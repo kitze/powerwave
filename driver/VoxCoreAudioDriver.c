@@ -1,8 +1,8 @@
 // VoxCoreAudioDriver.c
 // Ultra-low-latency macOS CoreAudio AudioServerPlugIn HAL Virtual Audio Driver
 // Exposes two full-duplex 48/44.1/96 kHz stereo loopback devices inside coreaudiod:
-//   1. "VoxCore MicFX"  (com.kitze.voxcore.driver.micfx)
-//   2. "VoxCore Stream" (com.kitze.voxcore.driver.stream)
+//   1. "PowerWave MicFX"  (io.kitze.powerwave.driver.micfx)
+//   2. "PowerWave Stream" (io.kitze.powerwave.driver.stream)
 // Zero IPC overhead, zero coreaudiod sandbox friction, ~2.7ms latency at 128 frames.
 
 #include <CoreAudio/AudioServerPlugIn.h>
@@ -14,10 +14,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-// Plug-in Factory UUID: 7A4C2F91-8E3B-4D15-9A60-2F7E4C1B8D01
+// Plug-in Factory UUID: 8B5D3A02-9F4C-4E26-8B71-3A8F5D2C9E12
 #define kVoxCorePlugInFactoryUUID CFUUIDGetConstantUUIDWithBytes(NULL, \
-    0x7A, 0x4C, 0x2F, 0x91, 0x8E, 0x3B, 0x4D, 0x15, \
-    0x9A, 0x60, 0x2F, 0x7E, 0x4C, 0x1B, 0x8D, 0x01)
+    0x8B, 0x5D, 0x3A, 0x02, 0x9F, 0x4C, 0x4E, 0x26, \
+    0x8B, 0x71, 0x3A, 0x8F, 0x5D, 0x2C, 0x9E, 0x12)
 
 #define kRingFrames 16384u // Power-of-2 (~341ms @ 48kHz)
 #define kRingMask   (kRingFrames - 1u)
@@ -69,18 +69,18 @@ static VoxVirtualDevice gDevices[kDeviceCount] = {
         .device_id = kObj_Dev0,
         .in_stream_id = kObj_Dev0_InStr,
         .out_stream_id = kObj_Dev0_OutStr,
-        .name = "VoxCore MicFX",
-        .uid = "com.kitze.voxcore.driver.micfx",
-        .model_uid = "com.kitze.voxcore.model.micfx",
+        .name = "PowerWave MicFX",
+        .uid = "io.kitze.powerwave.driver.micfx",
+        .model_uid = "io.kitze.powerwave.model.micfx",
         .sample_rate = 48000.0
     },
     {
         .device_id = kObj_Dev1,
         .in_stream_id = kObj_Dev1_InStr,
         .out_stream_id = kObj_Dev1_OutStr,
-        .name = "VoxCore Stream",
-        .uid = "com.kitze.voxcore.driver.stream",
-        .model_uid = "com.kitze.voxcore.model.stream",
+        .name = "PowerWave Stream",
+        .uid = "io.kitze.powerwave.driver.stream",
+        .model_uid = "io.kitze.powerwave.model.stream",
         .sample_rate = 48000.0
     }
 };
@@ -413,7 +413,7 @@ static OSStatus Vox_GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID 
             case kAudioObjectPropertyOwner:
                 *(AudioObjectID *)outData = kAudioObjectUnknown; *outSize = sizeof(AudioObjectID); return kAudioHardwareNoError;
             case kAudioObjectPropertyManufacturer:
-                *(CFStringRef *)outData = CFSTR("VoxCore"); *outSize = sizeof(CFStringRef); return kAudioHardwareNoError;
+                *(CFStringRef *)outData = CFSTR("PowerWave"); *outSize = sizeof(CFStringRef); return kAudioHardwareNoError;
             case kAudioPlugInPropertyResourceBundle:
                 *(CFStringRef *)outData = CFSTR(""); *outSize = sizeof(CFStringRef); return kAudioHardwareNoError;
             case kAudioObjectPropertyOwnedObjects:
@@ -502,7 +502,7 @@ static OSStatus Vox_GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID 
             *(CFStringRef *)outData = CFStringCreateWithCString(NULL, dev->name, kCFStringEncodingUTF8);
             *outSize = sizeof(CFStringRef); return kAudioHardwareNoError;
         case kAudioObjectPropertyManufacturer:
-            *(CFStringRef *)outData = CFSTR("VoxCore"); *outSize = sizeof(CFStringRef); return kAudioHardwareNoError;
+            *(CFStringRef *)outData = CFSTR("PowerWave"); *outSize = sizeof(CFStringRef); return kAudioHardwareNoError;
         case kAudioDevicePropertyDeviceUID:
             *(CFStringRef *)outData = CFStringCreateWithCString(NULL, dev->uid, kCFStringEncodingUTF8);
             *outSize = sizeof(CFStringRef); return kAudioHardwareNoError;
@@ -736,7 +736,7 @@ static AudioServerPlugInDriverInterface gDriverInterface = {
 static AudioServerPlugInDriverInterface *gDriverInterfacePtr = &gDriverInterface;
 
 __attribute__((visibility("default")))
-void *VoxCoreAudioPlugInFactory(CFAllocatorRef allocator, CFUUIDRef requestedTypeUUID) {
+void *PowerWaveAudioPlugInFactory(CFAllocatorRef allocator, CFUUIDRef requestedTypeUUID) {
     (void)allocator;
     if (CFEqual(requestedTypeUUID, kAudioServerPlugInTypeUUID)) {
         return &gDriverInterfacePtr;

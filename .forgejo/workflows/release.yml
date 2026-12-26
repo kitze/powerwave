@@ -1,9 +1,9 @@
-name: Release VoxCore
+name: Release PowerWave
 
-# Builds, Developer-ID signs, notarizes, and Sparkle-signs VoxCore.app (and bundled
-# VoxCoreAudio.driver) on the Mac Studio M5 Forgejo runner (m5-macos), then publishes
-# signed Stable/prerelease assets to the private kitze/voxcore GitHub repo so
-# ReleaseFlow serves Sparkle updates at https://releaseflow.net/kitze/voxcore/sparkle/appcast.xml.
+# Builds, Developer-ID signs, notarizes, and Sparkle-signs PowerWave.app (and bundled
+# PowerWaveAudio.driver) on the Mac Studio M5 Forgejo runner (m5-macos), then publishes
+# signed Stable/prerelease assets to the private kitze/powerwave GitHub repo so
+# ReleaseFlow serves Sparkle updates at https://releaseflow.net/kitze/powerwave/sparkle/appcast.xml.
 
 on:
   push:
@@ -42,7 +42,7 @@ jobs:
     runs-on: m5-macos
     timeout-minutes: 60
     env:
-      VOXCORE_BUILD_DIR: /Users/kitze/agent-work/cache/voxcore/.build
+      POWERWAVE_BUILD_DIR: /Users/kitze/agent-work/cache/powerwave/.build
     steps:
       - name: Checkout
         shell: bash
@@ -94,17 +94,17 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
           echo "variant=$VARIANT" >> "$GITHUB_OUTPUT"
-          echo "Building VoxCore $VERSION ($VARIANT)"
+          echo "Building PowerWave $VERSION ($VARIANT)"
 
       - name: Run Swift tests
         shell: bash
         run: |
           set -euo pipefail
           export PATH="/opt/homebrew/bin:$HOME/.local/bin:$PATH"
-          mkdir -p "$VOXCORE_BUILD_DIR"
-          swift test --scratch-path "$VOXCORE_BUILD_DIR"
+          mkdir -p "$POWERWAVE_BUILD_DIR"
+          swift test --scratch-path "$POWERWAVE_BUILD_DIR"
 
-      - name: Build, sign, notarize, and Sparkle-sign VoxCore
+      - name: Build, sign, notarize, and Sparkle-sign PowerWave
         shell: bash
         env:
           VERSION: ${{ steps.ver.outputs.version }}
@@ -113,7 +113,7 @@ jobs:
           set -euo pipefail
           export PATH="/opt/homebrew/bin:$HOME/.local/bin:$PATH"
           RUNNER_TEMP="${RUNNER_TEMP:-/tmp/voxcore-runner-tmp}"
-          mkdir -p "$VOXCORE_BUILD_DIR" "$RUNNER_TEMP"
+          mkdir -p "$POWERWAVE_BUILD_DIR" "$RUNNER_TEMP"
 
           config="$HOME/.config/isocast-release/env"
           cleanup() {
@@ -147,14 +147,14 @@ jobs:
             export CODE_SIGN_IDENTITY
           fi
 
-          out="$RUNNER_TEMP/voxcore-build"
+          out="$RUNNER_TEMP/powerwave-build"
           chmod +x Scripts/build-release.sh
           if [[ "$VARIANT" == "dev" ]]; then
             Scripts/build-release.sh "$out" --version "$VERSION" --dev --ad-hoc
           else
             Scripts/build-release.sh "$out" --version "$VERSION"
           fi
-          cat "$out/voxcore.env" >> "$GITHUB_ENV"
+          cat "$out/powerwave.env" >> "$GITHUB_ENV"
 
       - name: Archive latest build on Mac Studio
         shell: bash
@@ -162,7 +162,7 @@ jobs:
           VARIANT: ${{ steps.ver.outputs.variant }}
         run: |
           set -euo pipefail
-          keep="/Users/kitze/agent-work/builds/voxcore/${VARIANT}"
+          keep="/Users/kitze/agent-work/builds/powerwave/${VARIANT}"
           mkdir -p "$keep"
           rm -f "$keep"/*.zip "$keep"/*.dmg "$keep"/*.sig "$keep"/*.sha256 "$keep"/SHA256SUMS
           cp "$zip" "$zip_sha256" "$dmg" "$dmg_sha256" "$checksums" "$keep/"
@@ -180,7 +180,7 @@ jobs:
           set -euo pipefail
           unset GITHUB_TOKEN GH_TOKEN
           export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
-          REPO="kitze/voxcore"
+          REPO="kitze/powerwave"
           VIS="$(gh repo view "$REPO" --json visibility --jq '.visibility')"
           [[ "$VIS" == "PRIVATE" ]] || { echo "::error::refusing to push to non-private repo $REPO ($VIS)"; exit 1; }
           if ! git -c credential.helper='!gh auth git-credential' ls-remote --exit-code --tags "https://github.com/${REPO}.git" "refs/tags/${TAG}" >/dev/null 2>&1; then
@@ -190,7 +190,7 @@ jobs:
           if [[ "$VERSION" == *-* ]]; then
             PRE_FLAG=(--prerelease)
           fi
-          NOTES="VoxCore ${VERSION} (commit ${commit:0:7})"
+          NOTES="PowerWave ${VERSION} (commit ${commit:0:7})"
           ASSETS=("$zip" "$zip_sha256" "$dmg" "$dmg_sha256" "$checksums")
           if [[ -n "${zip_sig:-}" && -f "${zip_sig:-}" ]]; then
             ASSETS=("$zip" "$zip_sig" "$zip_sha256" "$dmg" "$dmg_sha256" "$checksums")
@@ -199,7 +199,7 @@ jobs:
             gh release upload "$TAG" --repo "$REPO" --clobber "${ASSETS[@]}"
           else
             gh release create "$TAG" --repo "$REPO" \
-              --title "VoxCore ${VERSION}" \
+              --title "PowerWave ${VERSION}" \
               ${PRE_FLAG[@]+"${PRE_FLAG[@]}"} \
               --notes "$NOTES" \
               "${ASSETS[@]}"

@@ -43,7 +43,7 @@ public struct CoreAudioDeviceInfo: Identifiable, Hashable {
     }
 
     public var isVoxCoreVirtual: Bool {
-        uid.hasPrefix("com.kitze.voxcore.driver.")
+        uid.hasPrefix("io.kitze.powerwave.driver.") || uid.hasPrefix("com.kitze.voxcore.driver.")
     }
 }
 
@@ -56,8 +56,8 @@ public struct RunningAudioApp: Identifiable, Hashable {
 }
 
 public enum CoreAudioDevices {
-    public static let micFXDeviceUID  = "com.kitze.voxcore.driver.micfx"
-    public static let streamDeviceUID = "com.kitze.voxcore.driver.stream"
+    public static let micFXDeviceUID  = "io.kitze.powerwave.driver.micfx"
+    public static let streamDeviceUID = "io.kitze.powerwave.driver.stream"
 
     public static func allDevices() -> [CoreAudioDeviceInfo] {
         var addr = AudioObjectPropertyAddress(
@@ -217,7 +217,7 @@ public enum CoreAudioDevices {
     /// Stable snapshot of non-private/non-tap devices used to detect real topology changes
     public static func deviceTopologySignature() -> [String] {
         allDevices()
-            .filter { !$0.uid.hasPrefix("com.kitze.voxcore.tap.") }
+            .filter { !$0.uid.hasPrefix("io.kitze.powerwave.tap.") && !$0.uid.hasPrefix("com.kitze.voxcore.tap.") }
             .map { "\($0.uid)|\($0.objectID)|\($0.inputChannels)|\($0.outputChannels)" }
             .sorted()
     }
@@ -376,7 +376,7 @@ public enum CoreAudioDevices {
 
     public static func runningAppsForTapping() -> [RunningAudioApp] {
         let activeBids = activeAudioBundleIDs()
-        let selfBid = Bundle.main.bundleIdentifier ?? "com.kitze.voxcore"
+        let selfBid = Bundle.main.bundleIdentifier ?? "io.kitze.powerwave"
         var seen = Set<String>()
         var apps: [RunningAudioApp] = []
 

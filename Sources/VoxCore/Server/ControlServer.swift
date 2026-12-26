@@ -328,7 +328,7 @@ public final class ControlServer {
                 }
                 let actualPort = boundPort > 0 ? boundPort : port
                 let info = onGetMCPInfo?() ?? [
-                    "name": "voxcore",
+                    "name": "powerwave",
                     "protocol": "mcp-streamable-http",
                     "endpoint": "http://127.0.0.1:\(actualPort)/mcp",
                     "mcpAuthRequired": requireMCPAuth

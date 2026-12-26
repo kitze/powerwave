@@ -9,8 +9,26 @@ public final class AppIconCache {
     private let cache = NSCache<NSString, NSImage>()
     private var missingBundleIDs = Set<String>()
 
+    private var extraAppURLsByBundleID: [String: URL] = [:]
+
     private init() {
         cache.countLimit = 128
+        let args = CommandLine.arguments
+        var i = 0
+        while i + 1 < args.count {
+            if args[i] == "--extra-app-path" {
+                let path = args[i + 1]
+                let plistURL = URL(fileURLWithPath: path).appendingPathComponent("Contents/Info.plist")
+                if let data = try? Data(contentsOf: plistURL),
+                   let dict = (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) as? [String: Any],
+                   let bid = dict["CFBundleIdentifier"] as? String, !bid.isEmpty {
+                    extraAppURLsByBundleID[bid] = URL(fileURLWithPath: path)
+                }
+                i += 2
+            } else {
+                i += 1
+            }
+        }
     }
 
     public func icon(forBundleID bundleID: String) -> NSImage? {
@@ -28,6 +46,8 @@ public final class AppIconCache {
             resolved = NSWorkspace.shared.icon(forFile: url.path)
         } else if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
             resolved = NSWorkspace.shared.icon(forFile: appURL.path)
+        } else if let extraURL = extraAppURLsByBundleID[bundleID] {
+            resolved = NSWorkspace.shared.icon(forFile: extraURL.path)
         }
 
         if let img = resolved {
