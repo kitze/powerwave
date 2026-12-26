@@ -1,0 +1,875 @@
+import Foundation
+import CoreAudio
+import CVoxDSP
+
+/// Per-channel real-time audio runtime state (DSP + Voice Isolation + AU/VST3 Rack + 3 bus ring buffers)
+final class ChannelRuntime {
+    let channelID: String
+    var model: ChannelModel
+
+    let dsp: OpaquePointer // VoxChannelDSP*
+    let ringMonitor: OpaquePointer // VoxRingBuffer*
+    let ringStream: OpaquePointer
+    let ringMicFX: OpaquePointer
+
+    // Hardware input OR Process Tap source
+    var hwDeviceID: AudioDeviceID = kAudioObjectUnknown
+    var hwIOProcID: AudioDeviceIOProcID?
+    var processTap: ProcessTapCapture?
+    var activeBufferFrames: UInt32 = 0
+    var activeSampleRate: Double = 48000
+    var ioCallbackCount: UInt64 = 0
+
+    // Plugin chains (swapped atomically under an unfair/quick swap off audio thread)
+    private let fxLock = NSLock()
+    var voiceIsolationPlugin: HostedPluginInstance?
+    var fxInstances: [HostedPluginInstance] = []
+
+    // Real-time thread scratch buffers
+    var bufL = [Float](repeating: 0, count: 4096)
+    var bufR = [Float](repeating: 0, count: 4096)
+    var rawL = [Float](repeating: 0, count: 4096)
+
+    weak var voiceLab: VoiceLabRecorder?
+    var isPrimaryMic: Bool = false
+
+    init(model: ChannelModel, sampleRate: Double = 48000) {
+        self.channelID = model.id
+        self.model = model
+        self.activeSampleRate = sampleRate
+        self.dsp = vox_dsp_create(sampleRate)!
+        var cParams = model.dsp.toCParams()
+        vox_dsp_set_params(dsp, &cParams)
+        self.ringMonitor = vox_ring_create(16384)!
+        self.ringStream  = vox_ring_create(16384)!
+        self.ringMicFX   = vox_ring_create(16384)!
+    }
+
+    deinit {
+        stopSource()
+        vox_dsp_destroy(dsp)
+        vox_ring_destroy(ringMonitor)
+        vox_ring_destroy(ringStream)
+        vox_ring_destroy(ringMicFX)
+    }
+
+    func updateParams(_ newModel: ChannelModel) {
+        self.model = newModel
+        var cParams = newModel.dsp.toCParams()
+        vox_dsp_set_params(dsp, &cParams)
+        fxLock.withLock {
+            voiceIsolationPlugin?.bypassed = !newModel.voiceIsolationEnabled
+            voiceIsolationPlugin?.setFirstParameterNormalized(newModel.voiceIsolationStrength)
+            for slot in newModel.fxSlots {
+                if let inst = fxInstances.first(where: { $0.slotID == slot.id }) {
+                    inst.bypassed = slot.bypassed
+                }
+            }
+        }
+    }
+
+    func setVoiceIsolationPlugin(_ inst: HostedPluginInstance?) {
+        fxLock.withLock {
+            self.voiceIsolationPlugin = inst
+            self.voiceIsolationPlugin?.bypassed = !model.voiceIsolationEnabled
+            self.voiceIsolationPlugin?.setFirstParameterNormalized(model.voiceIsolationStrength)
+        }
+    }
+
+    func setFXInstances(_ list: [HostedPluginInstance]) {
+        fxLock.withLock { self.fxInstances = list }
+    }
+
+    func fxInstance(forSlotID id: String) -> HostedPluginInstance? {
+        fxLock.withLock { fxInstances.first { $0.slotID == id } }
+    }
+
+    func stopSource(resetMeters: Bool = true) {
+        if hwDeviceID != kAudioObjectUnknown, let proc = hwIOProcID {
+            AudioDeviceStop(hwDeviceID, proc)
+            AudioDeviceDestroyIOProcID(hwDeviceID, proc)
+        }
+        hwIOProcID = nil
+        hwDeviceID = kAudioObjectUnknown
+        activeBufferFrames = 0
+        processTap?.stop()
+        processTap = nil
+        vox_ring_clear(ringMonitor)
+        vox_ring_clear(ringStream)
+        vox_ring_clear(ringMicFX)
+        if resetMeters {
+            vox_dsp_reset(dsp, activeSampleRate)
+        }
+    }
+
+    func isSourceHealthy(expectedBufferFrames: UInt32) -> Bool {
+        guard activeBufferFrames == expectedBufferFrames else { return false }
+        switch model.kind {
+        case .hardwareInput(let uid, _):
+            guard hwDeviceID != kAudioObjectUnknown, hwIOProcID != nil else { return false }
+            guard CoreAudioDevices.isDeviceAlive(hwDeviceID) else { return false }
+            guard CoreAudioDevices.isDeviceRunning(hwDeviceID) else { return false }
+            guard let dev = CoreAudioDevices.device(forUID: uid), dev.objectID == hwDeviceID else { return false }
+            return true
+        case .appTap:
+            return processTap?.isRunning == true
+        }
+    }
+
+    func startSource(bufferFrames: UInt32) -> String? {
+        stopSource(resetMeters: true)
+        maxRingFrames = max(256, bufferFrames * 3)
+        switch model.kind {
+        case .hardwareInput(let uid, _):
+            guard let dev = CoreAudioDevices.device(forUID: uid) else {
+                NSLog("[VoxCore] Input device not connected for %@ (uid=%@)", model.name, uid)
+                return "Input device not connected"
+            }
+            hwDeviceID = dev.objectID
+            let srErr = CoreAudioDevices.setNominalSampleRate(dev.objectID, rate: 48000)
+            let effectiveSR: Double
+            if srErr != noErr, let curSR = CoreAudioDevices.currentSampleRate(dev.objectID), curSR > 8000 {
+                effectiveSR = curSR
+            } else {
+                effectiveSR = 48000
+            }
+            if abs(effectiveSR - activeSampleRate) > 1.0 {
+                activeSampleRate = effectiveSR
+                vox_dsp_reset(dsp, effectiveSR)
+            }
+            let appliedFrames = CoreAudioDevices.setBufferFrameSize(dev.objectID, frames: bufferFrames)
+            maxRingFrames = max(256, max(bufferFrames, appliedFrames) * 3)
+
+            let ptr = Unmanaged.passUnretained(self).toOpaque()
+            var procID: AudioDeviceIOProcID?
+            let err = AudioDeviceCreateIOProcID(dev.objectID, { _, _, inInputData, _, _, _, clientData in
+                guard let clientData = clientData else { return noErr }
+                let rt = Unmanaged<ChannelRuntime>.fromOpaque(clientData).takeUnretainedValue()
+                rt.handleHardwareInput(inInputData)
+                return noErr
+            }, ptr, &procID)
+            guard err == noErr, let validProc = procID else {
+                hwDeviceID = kAudioObjectUnknown
+                NSLog("[VoxCore] AudioDeviceCreateIOProcID failed for %@ (id=%u, OSStatus=%d)", dev.name, dev.objectID, err)
+                return "Failed to attach CoreAudio input (OSStatus \(err))"
+            }
+            hwIOProcID = validProc
+            let sErr = AudioDeviceStart(dev.objectID, validProc)
+            if sErr != noErr {
+                NSLog("[VoxCore] AudioDeviceStart failed for %@ (id=%u, OSStatus=%d)", dev.name, dev.objectID, sErr)
+                stopSource(resetMeters: true)
+                return "AudioDeviceStart input failed (OSStatus \(sErr))"
+            }
+            activeBufferFrames = bufferFrames
+            NSLog("[VoxCore] Started hardware input %@ (id=%u, reqBuf=%u, actualBuf=%u, sr=%.0f)", dev.name, dev.objectID, bufferFrames, appliedFrames, effectiveSR)
+            return nil
+
+        case .appTap(let bundleID, let appName):
+            let tap = ProcessTapCapture(bundleID: bundleID, appName: appName) { [weak self] left, right, frames in
+                self?.processAndDistribute(left: left, right: right, frames: frames)
+            }
+            if tap.start(bufferFrames: bufferFrames) {
+                self.processTap = tap
+                self.activeBufferFrames = bufferFrames
+                return nil
+            } else {
+                let err = tap.lastError ?? "Tap failed"
+                NSLog("[VoxCore] Process tap failed for %@: %@", appName, err)
+                return err
+            }
+        }
+    }
+
+    private func handleHardwareInput(_ inData: UnsafePointer<AudioBufferList>?) {
+        guard let inData = inData else { return }
+        let abl = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inData))
+        guard !abl.isEmpty, let firstData = abl[0].mData else { return }
+
+        let mode: HardwareInputMode
+        if case .hardwareInput(_, let m) = model.kind { mode = m } else { mode = .monoCh1 }
+
+        // Handle both interleaved multi-channel (Scarlett 4i4 = 1 buffer x 6ch) and non-interleaved buffers
+        let frames: Int
+        if abl.count == 1 {
+            let totalCh = max(1, Int(abl[0].mNumberChannels))
+            frames = min(Int(abl[0].mDataByteSize) / (MemoryLayout<Float>.size * totalCh), bufL.count)
+            let src = firstData.assumingMemoryBound(to: Float.self)
+            bufL.withUnsafeMutableBufferPointer { dstL in
+                bufR.withUnsafeMutableBufferPointer { dstR in
+                    switch mode {
+                    case .monoCh1:
+                        let c = min(0, totalCh - 1)
+                        for i in 0..<frames { let s = src[i * totalCh + c]; dstL[i] = s; dstR[i] = s }
+                    case .monoCh2:
+                        let c = min(1, totalCh - 1)
+                        for i in 0..<frames { let s = src[i * totalCh + c]; dstL[i] = s; dstR[i] = s }
+                    case .monoCh3:
+                        let c = min(2, totalCh - 1)
+                        for i in 0..<frames { let s = src[i * totalCh + c]; dstL[i] = s; dstR[i] = s }
+                    case .monoCh4:
+                        let c = min(3, totalCh - 1)
+                        for i in 0..<frames { let s = src[i * totalCh + c]; dstL[i] = s; dstR[i] = s }
+                    case .stereo12:
+                        let c1 = min(1, totalCh - 1)
+                        for i in 0..<frames { dstL[i] = src[i * totalCh]; dstR[i] = src[i * totalCh + c1] }
+                    case .stereo34:
+                        let c2 = min(2, totalCh - 1)
+                        let c3 = min(3, totalCh - 1)
+                        for i in 0..<frames { dstL[i] = src[i * totalCh + c2]; dstR[i] = src[i * totalCh + c3] }
+                    }
+                    processAndDistribute(left: dstL.baseAddress!, right: dstR.baseAddress!, frames: UInt32(frames))
+                }
+            }
+        } else {
+            let totalCh = abl.count
+            frames = min(Int(abl[0].mDataByteSize) / MemoryLayout<Float>.size, bufL.count)
+            func ptr(_ idx: Int) -> UnsafeMutablePointer<Float> {
+                let c = min(idx, totalCh - 1)
+                return abl[c].mData!.assumingMemoryBound(to: Float.self)
+            }
+            bufL.withUnsafeMutableBufferPointer { dstL in
+                bufR.withUnsafeMutableBufferPointer { dstR in
+                    switch mode {
+                    case .monoCh1:
+                        let p = ptr(0); memcpy(dstL.baseAddress!, p, frames * 4); memcpy(dstR.baseAddress!, p, frames * 4)
+                    case .monoCh2:
+                        let p = ptr(1); memcpy(dstL.baseAddress!, p, frames * 4); memcpy(dstR.baseAddress!, p, frames * 4)
+                    case .monoCh3:
+                        let p = ptr(2); memcpy(dstL.baseAddress!, p, frames * 4); memcpy(dstR.baseAddress!, p, frames * 4)
+                    case .monoCh4:
+                        let p = ptr(3); memcpy(dstL.baseAddress!, p, frames * 4); memcpy(dstR.baseAddress!, p, frames * 4)
+                    case .stereo12:
+                        memcpy(dstL.baseAddress!, ptr(0), frames * 4); memcpy(dstR.baseAddress!, ptr(1), frames * 4)
+                    case .stereo34:
+                        memcpy(dstL.baseAddress!, ptr(2), frames * 4); memcpy(dstR.baseAddress!, ptr(3), frames * 4)
+                    }
+                    processAndDistribute(left: dstL.baseAddress!, right: dstR.baseAddress!, frames: UInt32(frames))
+                }
+            }
+        }
+    }
+
+    var maxRingFrames: UInt32 = 384
+
+    func processAndDistribute(left: UnsafeMutablePointer<Float>, right: UnsafeMutablePointer<Float>, frames: UInt32) {
+        let n = Int(frames)
+        guard n > 0, n <= rawL.count else { return }
+        ioCallbackCount &+= 1
+
+        if isPrimaryMic, let lab = voiceLab, lab.isRecording {
+            rawL.withUnsafeMutableBufferPointer { rPtr in
+                memcpy(rPtr.baseAddress!, left, n * MemoryLayout<Float>.size)
+            }
+        }
+
+        // 1. Optional Apple Neural Engine AUSoundIsolation (runs pre-EQ/Comp to strip room noise first!)
+        if fxLock.try() {
+            if let iso = voiceIsolationPlugin, !iso.bypassed {
+                iso.processStereo(left: left, right: right, frames: frames)
+            }
+            fxLock.unlock()
+        }
+
+        // 2. Lock-free C11 Studio DSP (HPF 24dB/oct, Gate, 4-band EQ, De-Esser, Comp, ClipGuard Limiter, FFT, LUFS)
+        vox_dsp_process_stereo(dsp, left, right, frames)
+
+        // 3. Ordered AU / VST3 Plugin Rack (Elgato Marketplace AUs, standalone Voice Focus AU, FabFilter, etc.)
+        if fxLock.try() {
+            for plugin in fxInstances where !plugin.bypassed {
+                plugin.processStereo(left: left, right: right, frames: frames)
+            }
+            fxLock.unlock()
+        }
+
+        if isPrimaryMic, let lab = voiceLab, lab.isRecording {
+            rawL.withUnsafeBufferPointer { rPtr in
+                lab.ingestAudio(rawL: rPtr.baseAddress!, procL: left, frames: n)
+            }
+        }
+
+        // 4. Fan out to all 3 lock-free mix bus ring buffers with tight latency ceiling
+        let maxQueued: UInt32 = max(256, maxRingFrames)
+        if vox_ring_available_read(ringMonitor) > maxQueued { vox_ring_clear(ringMonitor) }
+        if vox_ring_available_read(ringStream)  > maxQueued * 2 { vox_ring_clear(ringStream) }
+        if vox_ring_available_read(ringMicFX)   > maxQueued * 2 { vox_ring_clear(ringMicFX) }
+
+        _ = vox_ring_write(ringMonitor, left, right, frames)
+        _ = vox_ring_write(ringStream,  left, right, frames)
+        _ = vox_ring_write(ringMicFX,   left, right, frames)
+    }
+
+    func readMeters() -> MeterData {
+        var snap = VoxMeterSnapshot()
+        vox_dsp_read_meters(dsp, &snap)
+        return MeterData.fromC(snap)
+    }
+}
+
+/// Master low-latency CoreAudio mixing & routing engine
+public final class VoxAudioEngine {
+    public let voiceLab = VoiceLabRecorder()
+    public private(set) var bufferFrames: UInt32 = 128
+    public private(set) var sampleRate: Double = 48000
+    public private(set) var isMonitorRunning: Bool = false
+    public private(set) var isMicFXDriverConnected: Bool = false
+    public private(set) var isStreamDriverConnected: Bool = false
+    public private(set) var cpuLoadPercent: Double = 0.0
+    public private(set) var xrunCount: Int = 0
+    public private(set) var channelErrors: [String: String] = [:]
+
+    /// Invoked on a background queue when coreaudiod restarts (serviceRestarted = true)
+    /// or the CoreAudio hardware device list changes (serviceRestarted = false).
+    public var onHardwareTopologyChanged: ((Bool) -> Void)?
+
+    private let stateLock = NSLock()
+    private var runtimes: [ChannelRuntime] = []
+    private let caEventQueue = DispatchQueue(label: "com.kitze.voxcore.coreaudio.events")
+    private var devicesListenerBlock: AudioObjectPropertyListenerBlock?
+    private var restartListenerBlock: AudioObjectPropertyListenerBlock?
+    private var lastDeviceSignature: [String] = []
+    private var outputBufferFrames: UInt32 = 0
+    private var activeMonitorUID: String = ""
+
+    // Master bus volumes / mutes
+    private var masterVolMonitor: Float = 1.0
+    private var masterVolStream: Float = 1.0
+    private var masterVolMicFX: Float = 1.0
+    private var masterMuteMonitor: Bool = false
+    private var masterMuteStream: Bool = false
+    private var masterMuteMicFX: Bool = false
+
+    // Bus master DSP meters
+    private let busMeterMonitor: OpaquePointer
+    private let busMeterStream: OpaquePointer
+    private let busMeterMicFX: OpaquePointer
+
+    // CoreAudio output devices
+    private var monitorDevID: AudioDeviceID = kAudioObjectUnknown
+    private var monitorProcID: AudioDeviceIOProcID?
+
+    private var micFXDevID: AudioDeviceID = kAudioObjectUnknown
+    private var micFXProcID: AudioDeviceIOProcID?
+
+    private var streamDevID: AudioDeviceID = kAudioObjectUnknown
+    private var streamProcID: AudioDeviceIOProcID?
+
+    // Dedicated mix scratch buffers per output thread (zero cross-thread contention!)
+    private var monL = [Float](repeating: 0, count: 4096), monR = [Float](repeating: 0, count: 4096)
+    private var strL = [Float](repeating: 0, count: 4096), strR = [Float](repeating: 0, count: 4096)
+    private var mfxL = [Float](repeating: 0, count: 4096), mfxR = [Float](repeating: 0, count: 4096)
+
+    public init() {
+        var flat = vox_dsp_default_params()
+        flat.bypass_all = true
+        self.busMeterMonitor = vox_dsp_create(48000)!
+        self.busMeterStream  = vox_dsp_create(48000)!
+        self.busMeterMicFX   = vox_dsp_create(48000)!
+        vox_dsp_set_params(busMeterMonitor, &flat)
+        vox_dsp_set_params(busMeterStream,  &flat)
+        vox_dsp_set_params(busMeterMicFX,   &flat)
+        self.lastDeviceSignature = CoreAudioDevices.deviceTopologySignature()
+        installCoreAudioListeners()
+    }
+
+    deinit {
+        removeCoreAudioListeners()
+        stopAll()
+        vox_dsp_destroy(busMeterMonitor)
+        vox_dsp_destroy(busMeterStream)
+        vox_dsp_destroy(busMeterMicFX)
+    }
+
+    private func installCoreAudioListeners() {
+        let sysObj = AudioObjectID(kAudioObjectSystemObject)
+
+        var restartAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyServiceRestarted,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let restartBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self = self else { return }
+            NSLog("[VoxCore] CoreAudio daemon (coreaudiod) restarted — triggering full reconnect")
+            self.lastDeviceSignature = []
+            self.onHardwareTopologyChanged?(true)
+        }
+        if AudioObjectAddPropertyListenerBlock(sysObj, &restartAddr, caEventQueue, restartBlock) == noErr {
+            self.restartListenerBlock = restartBlock
+        }
+
+        var devicesAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let devicesBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self = self else { return }
+            let sig = CoreAudioDevices.deviceTopologySignature()
+            guard sig != self.lastDeviceSignature else { return }
+            self.lastDeviceSignature = sig
+            NSLog("[VoxCore] CoreAudio hardware device list changed (%d devices) — triggering device sync", sig.count)
+            self.onHardwareTopologyChanged?(false)
+        }
+        if AudioObjectAddPropertyListenerBlock(sysObj, &devicesAddr, caEventQueue, devicesBlock) == noErr {
+            self.devicesListenerBlock = devicesBlock
+        }
+    }
+
+    private func removeCoreAudioListeners() {
+        let sysObj = AudioObjectID(kAudioObjectSystemObject)
+        if let block = restartListenerBlock {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyServiceRestarted,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(sysObj, &addr, caEventQueue, block)
+            restartListenerBlock = nil
+        }
+        if let block = devicesListenerBlock {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDevices,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(sysObj, &addr, caEventQueue, block)
+            devicesListenerBlock = nil
+        }
+    }
+
+    public func syncChannels(_ models: [ChannelModel], bufferFrames: UInt32, forceRestart: Bool = false) {
+        let bufferChanged = (self.bufferFrames != bufferFrames)
+        self.bufferFrames = bufferFrames
+        stateLock.lock()
+        let existingById = Dictionary(uniqueKeysWithValues: runtimes.map { ($0.channelID, $0) })
+        var next: [ChannelRuntime] = []
+        var errors: [String: String] = [:]
+
+        for (idx, m) in models.enumerated() {
+            if let rt = existingById[m.id] {
+                let kindChanged = (rt.model.kind != m.kind)
+                let needsRestart = forceRestart
+                    || kindChanged
+                    || bufferChanged
+                    || !rt.isSourceHealthy(expectedBufferFrames: bufferFrames)
+                rt.isPrimaryMic = (idx == 0)
+                rt.voiceLab = voiceLab
+                rt.updateParams(m)
+                if needsRestart {
+                    if let err = rt.startSource(bufferFrames: bufferFrames) { errors[m.id] = err }
+                }
+                next.append(rt)
+            } else {
+                let rt = ChannelRuntime(model: m, sampleRate: sampleRate)
+                rt.isPrimaryMic = (idx == 0)
+                rt.voiceLab = voiceLab
+                if let err = rt.startSource(bufferFrames: bufferFrames) { errors[m.id] = err }
+                next.append(rt)
+
+                // Async load Apple Neural Engine Voice Isolation AU + saved FX slots
+                let slotModels = m.fxSlots
+                let wantIso = m.voiceIsolationEnabled
+                let isoPlugin = PluginScanner.appleSoundIsolationPlugin()
+                Task {
+                    if wantIso {
+                        let iso = HostedPluginInstance(slotID: "ane-iso", info: isoPlugin, bypassed: false)
+                        if await iso.load(sampleRate: self.sampleRate, maxFrames: max(1024, bufferFrames)) {
+                            rt.setVoiceIsolationPlugin(iso)
+                        }
+                    }
+                    var loaded: [HostedPluginInstance] = []
+                    for s in slotModels {
+                        let inst = HostedPluginInstance(slotID: s.id, info: s.plugin, bypassed: s.bypassed)
+                        if await inst.load(sampleRate: self.sampleRate, maxFrames: max(1024, bufferFrames), stateBase64: s.stateBase64) {
+                            loaded.append(inst)
+                        }
+                    }
+                    rt.setFXInstances(loaded)
+                }
+            }
+        }
+
+        // Stop removed channels
+        let nextIds = Set(next.map { $0.channelID })
+        for (id, rt) in existingById where !nextIds.contains(id) {
+            rt.stopSource()
+        }
+
+        runtimes = next
+        channelErrors = errors
+        stateLock.unlock()
+    }
+
+    public func updateChannel(_ model: ChannelModel) {
+        stateLock.lock()
+        let rt = runtimes.first { $0.channelID == model.id }
+        stateLock.unlock()
+        guard let rt = rt else { return }
+
+        let kindChanged = rt.model.kind != model.kind
+        let isoNeedsLoad = model.voiceIsolationEnabled && (rt.voiceIsolationPlugin == nil)
+        rt.updateParams(model)
+
+        if kindChanged {
+            let err = rt.startSource(bufferFrames: bufferFrames)
+            stateLock.withLock { channelErrors[model.id] = err }
+        }
+        if isoNeedsLoad {
+            let isoPlugin = PluginScanner.appleSoundIsolationPlugin()
+            let strength = model.voiceIsolationStrength
+            Task {
+                let iso = HostedPluginInstance(slotID: "ane-iso", info: isoPlugin, bypassed: false)
+                if await iso.load(sampleRate: self.sampleRate, maxFrames: max(1024, self.bufferFrames)) {
+                    iso.setFirstParameterNormalized(strength)
+                    rt.setVoiceIsolationPlugin(iso)
+                }
+            }
+        }
+    }
+
+    public func addPlugin(_ plugin: AvailablePlugin, toChannel channelID: String, slotID: String) async -> Bool {
+        let rt = stateLock.withLock { runtimes.first { $0.channelID == channelID } }
+        guard let rt = rt else { return false }
+
+        let inst = HostedPluginInstance(slotID: slotID, info: plugin, bypassed: false)
+        guard await inst.load(sampleRate: sampleRate, maxFrames: max(1024, bufferFrames)) else { return false }
+        var cur = rt.fxInstances
+        cur.append(inst)
+        rt.setFXInstances(cur)
+        return true
+    }
+
+    public func removePlugin(slotID: String, fromChannel channelID: String) {
+        stateLock.lock()
+        let rt = runtimes.first { $0.channelID == channelID }
+        stateLock.unlock()
+        guard let rt = rt else { return }
+        if let inst = rt.fxInstance(forSlotID: slotID) {
+            inst.closeUI()
+            inst.unload()
+        }
+        rt.setFXInstances(rt.fxInstances.filter { $0.slotID != slotID })
+    }
+
+    @MainActor
+    public func openPluginUI(channelID: String, slotID: String) {
+        stateLock.lock()
+        let rt = runtimes.first { $0.channelID == channelID }
+        stateLock.unlock()
+        rt?.fxInstance(forSlotID: slotID)?.openUI()
+    }
+
+    public func updateMasters(monVol: Float, strVol: Float, mfxVol: Float, monMute: Bool, strMute: Bool, mfxMute: Bool) {
+        stateLock.withLock {
+            masterVolMonitor = monVol
+            masterVolStream = strVol
+            masterVolMicFX = mfxVol
+            masterMuteMonitor = monMute
+            masterMuteStream = strMute
+            masterMuteMicFX = mfxMute
+        }
+    }
+
+    private func areOutputsHealthy(monitorUID: String, bufferFrames: UInt32) -> Bool {
+        guard outputBufferFrames == bufferFrames else { return false }
+
+        // Check Monitor output
+        let targetMon = CoreAudioDevices.device(forUID: monitorUID) ?? CoreAudioDevices.outputDevices().first
+        if let mon = targetMon {
+            guard isMonitorRunning,
+                  monitorDevID == mon.objectID,
+                  activeMonitorUID == mon.uid,
+                  CoreAudioDevices.isDeviceAlive(monitorDevID),
+                  CoreAudioDevices.isDeviceRunning(monitorDevID) else {
+                return false
+            }
+        }
+
+        // Check Virtual MicFX driver output
+        if let mfx = CoreAudioDevices.device(forUID: CoreAudioDevices.micFXDeviceUID) {
+            guard isMicFXDriverConnected,
+                  micFXDevID == mfx.objectID,
+                  CoreAudioDevices.isDeviceAlive(micFXDevID),
+                  CoreAudioDevices.isDeviceRunning(micFXDevID) else {
+                return false
+            }
+        } else if isMicFXDriverConnected {
+            return false
+        }
+
+        // Check Virtual Stream driver output
+        if let str = CoreAudioDevices.device(forUID: CoreAudioDevices.streamDeviceUID) {
+            guard isStreamDriverConnected,
+                  streamDevID == str.objectID,
+                  CoreAudioDevices.isDeviceAlive(streamDevID),
+                  CoreAudioDevices.isDeviceRunning(streamDevID) else {
+                return false
+            }
+        } else if isStreamDriverConnected {
+            return false
+        }
+
+        return true
+    }
+
+    public func startOutputs(monitorUID: String, bufferFrames: UInt32, forceRestart: Bool = true) {
+        if !forceRestart && areOutputsHealthy(monitorUID: monitorUID, bufferFrames: bufferFrames) {
+            return
+        }
+        self.bufferFrames = bufferFrames
+        self.outputBufferFrames = bufferFrames
+        stopOutputs()
+
+        // 1. Monitor Output (Headphones / Speakers)
+        if let dev = CoreAudioDevices.device(forUID: monitorUID)
+            ?? CoreAudioDevices.outputDevices().first {
+            monitorDevID = dev.objectID
+            activeMonitorUID = dev.uid
+            CoreAudioDevices.setBufferFrameSize(dev.objectID, frames: bufferFrames)
+            let ptr = Unmanaged.passUnretained(self).toOpaque()
+            var proc: AudioDeviceIOProcID?
+            let cErr = AudioDeviceCreateIOProcID(dev.objectID, { _, _, _, _, outOutputData, _, clientData in
+                guard let clientData = clientData else { return noErr }
+                Unmanaged<VoxAudioEngine>.fromOpaque(clientData).takeUnretainedValue()
+                    .renderOutputBus(.monitor, outData: outOutputData)
+                return noErr
+            }, ptr, &proc)
+            if cErr == noErr, let p = proc {
+                monitorProcID = p
+                let sErr = AudioDeviceStart(dev.objectID, p)
+                isMonitorRunning = (sErr == noErr)
+                if sErr != noErr {
+                    NSLog("[VoxCore] AudioDeviceStart monitor failed for %@ (OSStatus=%d)", dev.name, sErr)
+                }
+            } else {
+                NSLog("[VoxCore] AudioDeviceCreateIOProcID monitor failed for %@ (OSStatus=%d)", dev.name, cErr)
+            }
+        }
+
+        // 2. Virtual VoxCore MicFX Driver Output (if VoxCoreAudio.driver is installed)
+        if let mfx = CoreAudioDevices.device(forUID: CoreAudioDevices.micFXDeviceUID) {
+            micFXDevID = mfx.objectID
+            CoreAudioDevices.setNominalSampleRate(mfx.objectID, rate: 48000)
+            CoreAudioDevices.setBufferFrameSize(mfx.objectID, frames: bufferFrames)
+            let ptr = Unmanaged.passUnretained(self).toOpaque()
+            var proc: AudioDeviceIOProcID?
+            let cErr = AudioDeviceCreateIOProcID(mfx.objectID, { _, _, _, _, outOutputData, _, clientData in
+                guard let clientData = clientData else { return noErr }
+                Unmanaged<VoxAudioEngine>.fromOpaque(clientData).takeUnretainedValue()
+                    .renderOutputBus(.micFX, outData: outOutputData)
+                return noErr
+            }, ptr, &proc)
+            if cErr == noErr, let p = proc {
+                micFXProcID = p
+                let sErr = AudioDeviceStart(mfx.objectID, p)
+                isMicFXDriverConnected = (sErr == noErr)
+                if sErr != noErr {
+                    NSLog("[VoxCore] AudioDeviceStart MicFX failed (OSStatus=%d)", sErr)
+                }
+            } else {
+                NSLog("[VoxCore] AudioDeviceCreateIOProcID MicFX failed (OSStatus=%d)", cErr)
+            }
+        }
+
+        // 3. Virtual VoxCore Stream Driver Output
+        if let str = CoreAudioDevices.device(forUID: CoreAudioDevices.streamDeviceUID) {
+            streamDevID = str.objectID
+            CoreAudioDevices.setNominalSampleRate(str.objectID, rate: 48000)
+            CoreAudioDevices.setBufferFrameSize(str.objectID, frames: bufferFrames)
+            let ptr = Unmanaged.passUnretained(self).toOpaque()
+            var proc: AudioDeviceIOProcID?
+            let cErr = AudioDeviceCreateIOProcID(str.objectID, { _, _, _, _, outOutputData, _, clientData in
+                guard let clientData = clientData else { return noErr }
+                Unmanaged<VoxAudioEngine>.fromOpaque(clientData).takeUnretainedValue()
+                    .renderOutputBus(.stream, outData: outOutputData)
+                return noErr
+            }, ptr, &proc)
+            if cErr == noErr, let p = proc {
+                streamProcID = p
+                let sErr = AudioDeviceStart(str.objectID, p)
+                isStreamDriverConnected = (sErr == noErr)
+                if sErr != noErr {
+                    NSLog("[VoxCore] AudioDeviceStart Stream failed (OSStatus=%d)", sErr)
+                }
+            } else {
+                NSLog("[VoxCore] AudioDeviceCreateIOProcID Stream failed (OSStatus=%d)", cErr)
+            }
+        }
+    }
+
+    public func stopOutputs() {
+        isMonitorRunning = false
+        isMicFXDriverConnected = false
+        isStreamDriverConnected = false
+        activeMonitorUID = ""
+        outputBufferFrames = 0
+        if monitorDevID != kAudioObjectUnknown, let p = monitorProcID {
+            AudioDeviceStop(monitorDevID, p); AudioDeviceDestroyIOProcID(monitorDevID, p)
+        }
+        monitorProcID = nil; monitorDevID = kAudioObjectUnknown
+
+        if micFXDevID != kAudioObjectUnknown, let p = micFXProcID {
+            AudioDeviceStop(micFXDevID, p); AudioDeviceDestroyIOProcID(micFXDevID, p)
+        }
+        micFXProcID = nil; micFXDevID = kAudioObjectUnknown
+
+        if streamDevID != kAudioObjectUnknown, let p = streamProcID {
+            AudioDeviceStop(streamDevID, p); AudioDeviceDestroyIOProcID(streamDevID, p)
+        }
+        streamProcID = nil; streamDevID = kAudioObjectUnknown
+    }
+
+    public func stopAll() {
+        stopOutputs()
+        stateLock.withLock {
+            for rt in runtimes { rt.stopSource() }
+            runtimes.removeAll()
+        }
+    }
+
+    private func renderOutputBus(_ bus: BusID, outData: UnsafeMutablePointer<AudioBufferList>?) {
+        guard let outData = outData else { return }
+        let abl = UnsafeMutableAudioBufferListPointer(outData)
+        guard !abl.isEmpty, let firstPtr = abl[0].mData else { return }
+
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let isInterleaved = (abl.count == 1)
+        let outCh = isInterleaved ? max(1, Int(abl[0].mNumberChannels)) : abl.count
+        let frames = min(
+            isInterleaved ? Int(abl[0].mDataByteSize) / (4 * outCh) : Int(abl[0].mDataByteSize) / 4,
+            4096
+        )
+        guard frames > 0 else { return }
+
+        let mixL: UnsafeMutablePointer<Float>
+        let mixR: UnsafeMutablePointer<Float>
+        switch bus {
+        case .monitor: mixL = monL.withUnsafeMutableBufferPointer { $0.baseAddress! }; mixR = monR.withUnsafeMutableBufferPointer { $0.baseAddress! }
+        case .stream:  mixL = strL.withUnsafeMutableBufferPointer { $0.baseAddress! }; mixR = strR.withUnsafeMutableBufferPointer { $0.baseAddress! }
+        case .micFX:   mixL = mfxL.withUnsafeMutableBufferPointer { $0.baseAddress! }; mixR = mfxR.withUnsafeMutableBufferPointer { $0.baseAddress! }
+        }
+        memset(mixL, 0, frames * 4)
+        memset(mixR, 0, frames * 4)
+
+        if stateLock.try() {
+            let anySolo = runtimes.contains { $0.model.solo }
+            let masterVol: Float
+            let masterMuted: Bool
+            switch bus {
+            case .monitor: masterVol = masterVolMonitor; masterMuted = masterMuteMonitor
+            case .stream:  masterVol = masterVolStream;  masterMuted = masterMuteStream
+            case .micFX:   masterVol = masterVolMicFX;   masterMuted = masterMuteMicFX
+            }
+
+            if !masterMuted {
+                for rt in runtimes {
+                    let ring: OpaquePointer
+                    switch bus {
+                    case .monitor: ring = rt.ringMonitor
+                    case .stream:  ring = rt.ringStream
+                    case .micFX:   ring = rt.ringMicFX
+                    }
+                    let muted = rt.model.isMuted(for: bus) || (anySolo && !rt.model.solo)
+                    let gain = muted ? 0.0 : (rt.model.volume(for: bus) * masterVol)
+                    _ = vox_ring_read_add(ring, mixL, mixR, UInt32(frames), gain, gain)
+                }
+            }
+            stateLock.unlock()
+        }
+
+        // Mix VoiceLab A/B playback into Monitor bus
+        if bus == .monitor {
+            voiceLab.mixPlayback(left: mixL, right: mixR, frames: frames)
+        }
+
+        // Soft clip master safety & measure bus meters
+        for i in 0..<frames {
+            mixL[i] = max(-0.995, min(0.995, mixL[i]))
+            mixR[i] = max(-0.995, min(0.995, mixR[i]))
+        }
+        let meterDSP: OpaquePointer
+        switch bus {
+        case .monitor: meterDSP = busMeterMonitor
+        case .stream:  meterDSP = busMeterStream
+        case .micFX:   meterDSP = busMeterMicFX
+        }
+        vox_dsp_process_stereo(meterDSP, mixL, mixR, UInt32(frames))
+
+        // Write to CoreAudio output buffer
+        if isInterleaved {
+            let dst = firstPtr.assumingMemoryBound(to: Float.self)
+            if outCh == 1 {
+                for i in 0..<frames { dst[i] = 0.5 * (mixL[i] + mixR[i]) }
+            } else {
+                for i in 0..<frames {
+                    dst[i * outCh] = mixL[i]
+                    dst[i * outCh + 1] = mixR[i]
+                    for c in 2..<outCh { dst[i * outCh + c] = 0 }
+                }
+            }
+        } else {
+            if let d0 = abl[0].mData { memcpy(d0, mixL, frames * 4) }
+            if abl.count >= 2, let d1 = abl[1].mData { memcpy(d1, mixR, frames * 4) }
+        }
+
+        if bus == .monitor {
+            let elapsed = CFAbsoluteTimeGetCurrent() - t0
+            let budget = Double(frames) / sampleRate
+            let pct = min(100.0, (elapsed / max(1e-6, budget)) * 100.0)
+            cpuLoadPercent = cpuLoadPercent * 0.9 + pct * 0.1
+            if elapsed > budget { xrunCount += 1 }
+        }
+    }
+
+    public func readAllMeters() -> (channels: [String: MeterData], buses: [BusID: MeterData]) {
+        var chMeters: [String: MeterData] = [:]
+        stateLock.withLock {
+            for rt in runtimes { chMeters[rt.channelID] = rt.readMeters() }
+        }
+        var monSnap = VoxMeterSnapshot(), strSnap = VoxMeterSnapshot(), mfxSnap = VoxMeterSnapshot()
+        vox_dsp_read_meters(busMeterMonitor, &monSnap)
+        vox_dsp_read_meters(busMeterStream,  &strSnap)
+        vox_dsp_read_meters(busMeterMicFX,   &mfxSnap)
+        return (
+            channels: chMeters,
+            buses: [
+                .monitor: MeterData.fromC(monSnap),
+                .stream:  MeterData.fromC(strSnap),
+                .micFX:   MeterData.fromC(mfxSnap)
+            ]
+        )
+    }
+
+    public struct ChannelRuntimeStatus {
+        public let sourceRunning: Bool
+        public let ioCallbacks: UInt64
+        public let activeBufferFrames: UInt32
+        public let sampleRate: Double
+    }
+
+    public func channelRuntimeStatuses() -> [String: ChannelRuntimeStatus] {
+        var result: [String: ChannelRuntimeStatus] = [:]
+        stateLock.withLock {
+            for rt in runtimes {
+                let running: Bool
+                switch rt.model.kind {
+                case .hardwareInput:
+                    running = (rt.hwDeviceID != kAudioObjectUnknown && rt.hwIOProcID != nil)
+                case .appTap:
+                    running = (rt.processTap?.isRunning == true)
+                }
+                result[rt.channelID] = ChannelRuntimeStatus(
+                    sourceRunning: running,
+                    ioCallbacks: rt.ioCallbackCount,
+                    activeBufferFrames: rt.activeBufferFrames,
+                    sampleRate: rt.activeSampleRate
+                )
+            }
+        }
+        return result
+    }
+
+    public var estimatedLatencyMs: Double {
+        (Double(bufferFrames) / sampleRate) * 1000.0 * 2.0
+    }
+}

@@ -1,0 +1,120 @@
+{
+  "UUID": "com.kitze.voxcore",
+  "SDKVersion": 2,
+  "Author": "Kitze",
+  "CodePath": "bin/plugin",
+  "Description": "Ultra-low-latency native macOS Wave Link alternative with SM7B DSP, CoreAudio Process Taps, and AU/VST3 hosting.",
+  "Name": "VoxCore",
+  "Icon": "icons/plugin",
+  "Version": "1.0.0.0",
+  "OS": [
+    {
+      "Platform": "mac",
+      "MinimumVersion": "14"
+    }
+  ],
+  "Software": {
+    "MinimumVersion": "6.4"
+  },
+  "Category": "VoxCore Audio",
+  "CategoryIcon": "icons/plugin",
+  "Actions": [
+    {
+      "UUID": "com.kitze.voxcore.mic-mute",
+      "Name": "Mic Mute Toggle",
+      "Icon": "icons/mic",
+      "Controllers": ["Keypad"],
+      "Tooltip": "Mute or unmute SM7B MicFX + Stream output",
+      "States": [
+        { "Image": "icons/mic", "TitleAlignment": "bottom", "FontSize": 10 }
+      ],
+      "SupportedInMultiActions": true
+    },
+    {
+      "UUID": "com.kitze.voxcore.channel-dial",
+      "Name": "Channel Volume Dial",
+      "Icon": "icons/dial",
+      "Controllers": ["Encoder"],
+      "Tooltip": "Rotate to control channel volume, press to mute, tap strip to switch bus (MON/STR/MFX)",
+      "States": [{ "Image": "icons/dial" }],
+      "Encoder": {
+        "layout": "$A0",
+        "StackColor": "#0B0E15",
+        "TriggerDescription": {
+          "Rotate": "Adjust Volume",
+          "Push": "Toggle Mute",
+          "Touch": "Switch Bus (MON / STR / MFX)"
+        }
+      }
+    },
+    {
+      "UUID": "com.kitze.voxcore.gain-dial",
+      "Name": "SM7B Preamp Trim Dial",
+      "Icon": "icons/dial",
+      "Controllers": ["Encoder"],
+      "Tooltip": "Rotate to adjust digital preamp trim (-12 to +24 dB), press to toggle DSP bypass",
+      "States": [{ "Image": "icons/dial" }],
+      "Encoder": {
+        "layout": "$A0",
+        "StackColor": "#0B0E15",
+        "TriggerDescription": {
+          "Rotate": "Preamp Trim (dB)",
+          "Push": "Toggle DSP Bypass",
+          "Touch": "Next SM7B Preset"
+        }
+      }
+    },
+    {
+      "UUID": "com.kitze.voxcore.voice-isolation",
+      "Name": "Voice Isolation (ANE)",
+      "Icon": "icons/ane",
+      "Controllers": ["Keypad", "Encoder"],
+      "Tooltip": "Toggle Apple Neural Engine Voice Isolation or dial strength",
+      "States": [
+        { "Image": "icons/ane", "TitleAlignment": "bottom", "FontSize": 10 }
+      ],
+      "Encoder": {
+        "layout": "$A0",
+        "StackColor": "#0B0E15",
+        "TriggerDescription": {
+          "Rotate": "Isolation Strength",
+          "Push": "Toggle ON / OFF"
+        }
+      },
+      "SupportedInMultiActions": true
+    },
+    {
+      "UUID": "com.kitze.voxcore.preset",
+      "Name": "Cycle SM7B Preset",
+      "Icon": "icons/preset",
+      "Controllers": ["Keypad"],
+      "Tooltip": "Cycle SM7B voice presets (Broadcast, Crisp Podcast, Warm Radio, Late Night, dbx 286s, Raw)",
+      "States": [
+        { "Image": "icons/preset", "TitleAlignment": "bottom", "FontSize": 10 }
+      ],
+      "SupportedInMultiActions": true
+    },
+    {
+      "UUID": "com.kitze.voxcore.dsp-bypass",
+      "Name": "DSP Bypass (A/B)",
+      "Icon": "icons/dsp",
+      "Controllers": ["Keypad"],
+      "Tooltip": "Toggle built-in SM7B DSP processing on/off",
+      "States": [
+        { "Image": "icons/dsp", "TitleAlignment": "bottom", "FontSize": 10 }
+      ],
+      "SupportedInMultiActions": true
+    },
+    {
+      "UUID": "com.kitze.voxcore.monitor-output",
+      "Name": "Cycle Monitor Output",
+      "Icon": "icons/output",
+      "Controllers": ["Keypad"],
+      "Tooltip": "Switch Monitor Mix output device (Headphones / Speakers)",
+      "States": [
+        { "Image": "icons/output", "TitleAlignment": "bottom", "FontSize": 10 }
+      ],
+      "SupportedInMultiActions": true
+    }
+  ]
+}
