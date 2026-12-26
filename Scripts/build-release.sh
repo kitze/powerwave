@@ -12,7 +12,7 @@ root="$PWD"
 
 out="${1:?usage: Scripts/build-release.sh OUTPUT-DIRECTORY [--version X.Y.Z] [--dev] [--skip-notarize] [--ad-hoc]}"
 shift
-version="1.1.0"
+version="1.3.0"
 is_dev=0
 skip_notarize=0
 ad_hoc=0
@@ -124,16 +124,19 @@ if [ -d "$root/freedeck-plugin/com.kitze.voxcore.sdPlugin" ]; then
 fi
 
 # Build AppIcon.icns if Assets/app-icon.png exists
-if [ -f "$root/Assets/app-icon.png" ] && command -v iconutil >/dev/null && command -v sips >/dev/null; then
+if [ -f "$root/Assets/app-icon.png" ]; then
+    command -v iconutil >/dev/null || die "missing tool: iconutil"
+    command -v sips >/dev/null || die "missing tool: sips"
     echo "build-release: generating AppIcon.icns..."
     iconset="$work/AppIcon.iconset"
     mkdir -p "$iconset"
     for sz in 16 32 128 256 512; do
         sz2=$((sz * 2))
-        sips -z "$sz" "$sz" "$root/Assets/app-icon.png" --out "$iconset/icon_${sz}x${sz}.png" >/dev/null
-        sips -z "$sz2" "$sz2" "$root/Assets/app-icon.png" --out "$iconset/icon_${sz}x${sz}@2x.png" >/dev/null
+        sips -s format png -z "$sz" "$sz" "$root/Assets/app-icon.png" --out "$iconset/icon_${sz}x${sz}.png" >/dev/null
+        sips -s format png -z "$sz2" "$sz2" "$root/Assets/app-icon.png" --out "$iconset/icon_${sz}x${sz}@2x.png" >/dev/null
     done
     iconutil -c icns "$iconset" -o "$app/Contents/Resources/AppIcon.icns"
+    test -s "$app/Contents/Resources/AppIcon.icns" || die "failed to generate AppIcon.icns"
 fi
 
 source_commit="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
