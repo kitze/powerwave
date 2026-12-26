@@ -10,12 +10,13 @@ Native macOS Swift 6 / C11 / C++17 audio studio & mixer replacing Elgato Wave Li
 - `Sources/VoxCoreMCP/` (`voxcore-mcp` executable target) — stdio-to-HTTP JSON-RPC 2.0 MCP bridge proxying to `http://127.0.0.1:<port>/mcp`.
 - `Tests/VoxCoreTests/` — Unit tests for DSP (including adaptive clock-drift ring + zipper-free de-esser), monitor tap modes, 42-tool MCP server, Voice Lab WAV/BS.1770/history/diff, persistence/storage/driver status, and `AUSoundIsolation`.
 - `driver/` — CoreAudio `AudioServerPlugIn` HAL virtual audio driver (`VoxCore MicFX` & `VoxCore Stream`).
-- `freedeck-plugin/` — Stream Deck / Freedeck `.sdPlugin` (`ws://127.0.0.1:48955`) and reference Swift client.
+- `freedeck-plugin/` — Legacy Stream Deck / Freedeck `.sdPlugin` (`ws://127.0.0.1:48955`) and reference Swift client; promoted to standalone Swift 6 repo `freedeck-plugin-voxcore`.
 
 ## Canonical Checkouts & Privacy
 - Linux workspace: `cachy:~/code/mine/voxcore`
 - Apple Silicon build checkout: `kitzes-mac-studio:~/agent-work/repos/owned/voxcore`
-- GitHub repo: `kitze/voxcore` — **MUST remain `PRIVATE` with GitHub Actions OFF.**
+- Forgejo primary (`origin`): `ssh://git@192.168.1.180:2224/kitze/voxcore.git` (**PRIVATE**)
+- GitHub mirror (`github`): `https://github.com/kitze/voxcore.git` (**MUST remain `PRIVATE` with GitHub Actions OFF** — synced two-way via `forgejo-github-sync`).
 
 ## Dev vs Stable Separation
 - Stable: `com.kitze.voxcore`, data in `~/Library/Application Support/VoxCore/`, control port `48955`, Sparkle feed `https://releaseflow.net/kitze/voxcore/sparkle/appcast.xml`.
@@ -48,4 +49,4 @@ Native macOS Swift 6 / C11 / C++17 audio studio & mixer replacing Elgato Wave Li
 - CoreAudio HAL driver: `DriverInstaller` compares installed vs bundled `Info.plist` versions and preserves Developer ID signatures during install/update (only ad-hoc signs if signature verification fails).
 
 ## Releases
-- `.forgejo/workflows/release.yml` mirrors `freedeck`'s Forgejo `macos-arm64` runner pattern to sign/notarize/Sparkle-sign and publish to private GitHub `kitze/voxcore` for ReleaseFlow.
+- `.forgejo/workflows/release.yml` runs strictly on the local self-hosted M5 Ultra Forgejo runner (`runs-on: m5-macos`, where `~/.config/voxcore-release/` holds the Sparkle Ed25519 key) — zero cloud GitHub Actions. Signed/notarized/Sparkle-signed assets publish to private GitHub `kitze/voxcore` for ReleaseFlow.

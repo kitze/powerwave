@@ -1,7 +1,7 @@
 name: Release VoxCore
 
 # Builds, Developer-ID signs, notarizes, and Sparkle-signs VoxCore.app (and bundled
-# VoxCoreAudio.driver) on the Mac Studio Forgejo runner (macos-arm64), then publishes
+# VoxCoreAudio.driver) on the Mac Studio M5 Forgejo runner (m5-macos), then publishes
 # signed Stable/prerelease assets to the private kitze/voxcore GitHub repo so
 # ReleaseFlow serves Sparkle updates at https://releaseflow.net/kitze/voxcore/sparkle/appcast.xml.
 
@@ -14,7 +14,7 @@ on:
       version:
         description: "Release version (e.g. 1.1.0)"
         required: false
-        default: "1.1.0"
+        default: "1.2.1"
         type: string
       ref:
         description: "Branch, tag, or commit to build"
@@ -39,7 +39,7 @@ concurrency:
 
 jobs:
   release:
-    runs-on: macos-arm64
+    runs-on: m5-macos
     timeout-minutes: 60
     env:
       VOXCORE_BUILD_DIR: /Users/kitze/agent-work/cache/voxcore/.build
@@ -84,7 +84,7 @@ jobs:
           elif [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
             VERSION="${GITHUB_REF#refs/tags/v}"
           else
-            VERSION="1.1.0"
+            VERSION="1.2.1"
           fi
           VARIANT="${INPUT_VARIANT:-stable}"
           if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
