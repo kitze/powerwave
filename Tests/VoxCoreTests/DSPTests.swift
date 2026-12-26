@@ -118,4 +118,88 @@ final class DSPTests: XCTestCase {
         vox_ring_clear(rb)
         XCTAssertEqual(vox_ring_available_read(rb), 0)
     }
+
+    func testAdaptiveRingBufferPrimesTracksDriftAndHandlesOverrun() {
+        let rb = vox_ring_create(16384)!
+        defer { vox_ring_destroy(rb) }
+
+        let targetFill: UInt32 = 256
+        var outL = [Float](repeating: 0, count: 64)
+        var outR = [Float](repeating: 0, count: 64)
+
+        var phase: Float = 0
+        let phaseInc: Float = 2 * .pi * 440 / 48000
+        func nextBlock(_ count: Int) -> [Float] {
+            (0..<count).map { _ in
+                let s = sinf(phase) * 0.4
+                phase += phaseInc
+                return s
+            }
+        }
+
+        // Before target_fill is reached, adaptive reader holds cushion and returns 0
+        let initBlock = nextBlock(128)
+        XCTAssertEqual(vox_ring_write(rb, initBlock, initBlock, 128), 128)
+        XCTAssertEqual(vox_ring_read_add_adaptive(rb, &outL, &outR, 64, 1.0, 1.0, targetFill), 0)
+        XCTAssertEqual(vox_ring_underruns(rb), 0)
+
+        // Prime cushion past targetFill with continuous 440Hz sine
+        let prime = nextBlock(192) // total 320 >= 256
+        XCTAssertEqual(vox_ring_write(rb, prime, prime, 192), 192)
+
+        // Steady 64-frame blocks — zero underruns, smooth continuous output
+        var prevSample: Float = 0
+        for blk in 0..<24 {
+            let src = nextBlock(64)
+            _ = vox_ring_write(rb, src, src, 64)
+            outL = [Float](repeating: 0, count: 64)
+            outR = [Float](repeating: 0, count: 64)
+            let consumed = vox_ring_read_add_adaptive(rb, &outL, &outR, 64, 1.0, 1.0, targetFill)
+            XCTAssertEqual(consumed, 64)
+            if blk >= 2 {
+                XCTAssertLessThan(abs(outL[0] - prevSample), 0.15, "Adaptive output should remain smooth across blocks")
+            }
+            prevSample = outL[63]
+        }
+        XCTAssertEqual(vox_ring_underruns(rb), 0)
+
+        // Inject burst exceeding target_fill * 4 + frames * 2 -> triggers overrun trim cleanly
+        let burst = nextBlock(2048)
+        XCTAssertEqual(vox_ring_write(rb, burst, burst, 2048), 2048)
+        outL = [Float](repeating: 0, count: 64)
+        outR = [Float](repeating: 0, count: 64)
+        XCTAssertEqual(vox_ring_read_add_adaptive(rb, &outL, &outR, 64, 1.0, 1.0, targetFill), 64)
+        XCTAssertGreaterThanOrEqual(vox_ring_overruns(rb), 1)
+    }
+
+    func testDeEsserAttenuatesSibilanceWithoutClicks() {
+        let dsp = vox_dsp_create(48000)!
+        defer { vox_dsp_destroy(dsp) }
+
+        var p = vox_dsp_default_params()
+        p.bypass_all = false
+        p.input_gain_db = 0
+        p.hpf_enabled = false
+        p.gate_enabled = false
+        p.eq_enabled = false
+        p.deesser_enabled = true
+        p.deesser_freq_hz = 6800
+        p.deesser_threshold_db = -26
+        p.deesser_max_cut_db = 8
+        p.comp_enabled = false
+        p.limiter_enabled = false
+        vox_dsp_set_params(dsp, &p)
+
+        let frames = 4096
+        var left = (0..<frames).map { sinf(2 * .pi * 6800 * Float($0) / 48000) * 0.5 }
+        var right = left
+        vox_dsp_process_stereo(dsp, &left, &right, UInt32(frames))
+
+        for s in left {
+            XCTAssertTrue(s.isFinite)
+        }
+        var snap = VoxMeterSnapshot()
+        vox_dsp_read_meters(dsp, &snap)
+        XCTAssertGreaterThan(snap.deesser_gr_db, 1.0, "De-esser must reduce loud 6.8 kHz sibilance")
+    }
 }

@@ -121,6 +121,9 @@ uint32_t vox_ring_available_write(const VoxRingBuffer *rb);
 uint32_t vox_ring_write(VoxRingBuffer *rb, const float *left, const float *right, uint32_t frames);
 uint32_t vox_ring_read(VoxRingBuffer *rb, float *left, float *right, uint32_t frames);
 uint32_t vox_ring_read_add(VoxRingBuffer *rb, float *left, float *right, uint32_t frames, float gain_l, float gain_r);
+uint32_t vox_ring_read_add_adaptive(VoxRingBuffer *rb, float *left, float *right, uint32_t frames, float gain_l, float gain_r, uint32_t target_fill);
+uint32_t vox_ring_underruns(const VoxRingBuffer *rb);
+uint32_t vox_ring_overruns(const VoxRingBuffer *rb);
 
 #ifdef __cplusplus
 }

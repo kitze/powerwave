@@ -300,12 +300,7 @@ final class ChannelRuntime {
             }
         }
 
-        // 4. Fan out to all 3 lock-free mix bus ring buffers with tight latency ceiling
-        let maxQueued: UInt32 = max(256, maxRingFrames)
-        if vox_ring_available_read(ringMonitor) > maxQueued { vox_ring_clear(ringMonitor) }
-        if vox_ring_available_read(ringStream)  > maxQueued * 2 { vox_ring_clear(ringStream) }
-        if vox_ring_available_read(ringMicFX)   > maxQueued * 2 { vox_ring_clear(ringMicFX) }
-
+        // 4. Fan out to all 3 lock-free mix bus ring buffers (adaptive consumers handle clock drift smoothly — never hard-clear!)
         _ = vox_ring_write(ringMonitor, left, right, frames)
         _ = vox_ring_write(ringStream,  left, right, frames)
         _ = vox_ring_write(ringMicFX,   left, right, frames)
@@ -497,11 +492,13 @@ public final class VoxAudioEngine {
     public func syncChannels(_ models: [ChannelModel], bufferFrames: UInt32, forceRestart: Bool = false) {
         let bufferChanged = (self.bufferFrames != bufferFrames)
         self.bufferFrames = bufferFrames
+
+        // Snapshot existing runtimes in nanoseconds — NEVER hold stateLock across CoreAudio IPC!
         let existingById: [String: ChannelRuntime] = stateLock.withLock {
             Dictionary(uniqueKeysWithValues: runtimes.map { ($0.channelID, $0) })
         }
         var next: [ChannelRuntime] = []
-        var errors: [String: String] = [:]
+        var toStart: [(ChannelRuntime, String)] = []
 
         for (idx, m) in models.enumerated() {
             if let rt = existingById[m.id] {
@@ -514,14 +511,14 @@ public final class VoxAudioEngine {
                 rt.voiceLab = voiceLab
                 rt.updateParams(m)
                 if needsRestart {
-                    if let err = rt.startSource(bufferFrames: bufferFrames) { errors[m.id] = err }
+                    toStart.append((rt, m.id))
                 }
                 next.append(rt)
             } else {
                 let rt = ChannelRuntime(model: m, sampleRate: sampleRate)
                 rt.isPrimaryMic = (idx == 0)
                 rt.voiceLab = voiceLab
-                if let err = rt.startSource(bufferFrames: bufferFrames) { errors[m.id] = err }
+                toStart.append((rt, m.id))
                 next.append(rt)
 
                 // Async load Apple Neural Engine Voice Isolation AU + saved FX slots
@@ -550,14 +547,25 @@ public final class VoxAudioEngine {
             }
         }
 
-        // Stop removed channels
+        // Publish updated runtime list immediately so audio threads & UI never stall
         let nextIds = Set(next.map { $0.channelID })
-        for (id, rt) in existingById where !nextIds.contains(id) {
+        let removed = existingById.filter { !nextIds.contains($0.key) }.map { $0.value }
+        stateLock.withLock {
+            runtimes = next
+        }
+
+        // Run slow CoreAudio start/stop IPC completely lock-free!
+        for rt in removed {
             rt.stopSource()
+        }
+        var errors: [String: String] = [:]
+        for (rt, chId) in toStart {
+            if let err = rt.startSource(bufferFrames: bufferFrames) {
+                errors[chId] = err
+            }
         }
 
         stateLock.withLock {
-            runtimes = next
             channelErrors = errors
         }
     }
@@ -816,30 +824,32 @@ public final class VoxAudioEngine {
         memset(mixL, 0, frames * 4)
         memset(mixR, 0, frames * 4)
 
-        if stateLock.try() {
-            let anySolo = runtimes.contains { $0.model.solo }
-            let masterVol: Float
-            let masterMuted: Bool
-            switch bus {
-            case .monitor: masterVol = masterVolMonitor; masterMuted = masterMuteMonitor
-            case .stream:  masterVol = masterVolStream;  masterMuted = masterMuteStream
-            case .micFX:   masterVol = masterVolMicFX;   masterMuted = masterMuteMicFX
-            }
+        // Copy lightweight snapshot & master gains in nanoseconds so output threads NEVER drop blocks on lock contention!
+        stateLock.lock()
+        let activeRuntimes = runtimes
+        let masterVol: Float
+        let masterMuted: Bool
+        switch bus {
+        case .monitor: masterVol = masterVolMonitor; masterMuted = masterMuteMonitor
+        case .stream:  masterVol = masterVolStream;  masterMuted = masterMuteStream
+        case .micFX:   masterVol = masterVolMicFX;   masterMuted = masterMuteMicFX
+        }
+        let targetFill = max(256, bufferFrames * 3)
+        stateLock.unlock()
 
-            if !masterMuted {
-                for rt in runtimes {
-                    let ring: OpaquePointer
-                    switch bus {
-                    case .monitor: ring = rt.ringMonitor
-                    case .stream:  ring = rt.ringStream
-                    case .micFX:   ring = rt.ringMicFX
-                    }
-                    let muted = rt.model.isMuted(for: bus) || (anySolo && !rt.model.solo)
-                    let gain = muted ? 0.0 : (rt.model.volume(for: bus) * masterVol)
-                    _ = vox_ring_read_add(ring, mixL, mixR, UInt32(frames), gain, gain)
+        if !masterMuted {
+            let anySolo = activeRuntimes.contains { $0.model.solo }
+            for rt in activeRuntimes {
+                let ring: OpaquePointer
+                switch bus {
+                case .monitor: ring = rt.ringMonitor
+                case .stream:  ring = rt.ringStream
+                case .micFX:   ring = rt.ringMicFX
                 }
+                let muted = rt.model.isMuted(for: bus) || (anySolo && !rt.model.solo)
+                let gain = muted ? 0.0 : (rt.model.volume(for: bus) * masterVol)
+                _ = vox_ring_read_add_adaptive(ring, mixL, mixR, UInt32(frames), gain, gain, targetFill)
             }
-            stateLock.unlock()
         }
 
         // Mix VoiceLab A/B playback into Monitor bus
@@ -887,11 +897,9 @@ public final class VoxAudioEngine {
     }
 
     public func readAllMeters() -> (channels: [String: MeterData], buses: [BusID: MeterData]) {
+        let activeRuntimes = stateLock.withLock { runtimes }
         var chMeters: [String: MeterData] = [:]
-        if stateLock.try() {
-            for rt in runtimes { chMeters[rt.channelID] = rt.readMeters() }
-            stateLock.unlock()
-        }
+        for rt in activeRuntimes { chMeters[rt.channelID] = rt.readMeters() }
         var monSnap = VoxMeterSnapshot(), strSnap = VoxMeterSnapshot(), mfxSnap = VoxMeterSnapshot()
         vox_dsp_read_meters(busMeterMonitor, &monSnap)
         vox_dsp_read_meters(busMeterStream,  &strSnap)
@@ -914,24 +922,22 @@ public final class VoxAudioEngine {
     }
 
     public func channelRuntimeStatuses() -> [String: ChannelRuntimeStatus] {
+        let activeRuntimes = stateLock.withLock { runtimes }
         var result: [String: ChannelRuntimeStatus] = [:]
-        if stateLock.try() {
-            for rt in runtimes {
-                let running: Bool
-                switch rt.model.kind {
-                case .hardwareInput:
-                    running = (rt.hwDeviceID != kAudioObjectUnknown && rt.hwIOProcID != nil)
-                case .appTap:
-                    running = (rt.processTap?.isRunning == true)
-                }
-                result[rt.channelID] = ChannelRuntimeStatus(
-                    sourceRunning: running,
-                    ioCallbacks: rt.ioCallbackCount,
-                    activeBufferFrames: rt.activeBufferFrames,
-                    sampleRate: rt.activeSampleRate
-                )
+        for rt in activeRuntimes {
+            let running: Bool
+            switch rt.model.kind {
+            case .hardwareInput:
+                running = (rt.hwDeviceID != kAudioObjectUnknown && rt.hwIOProcID != nil)
+            case .appTap:
+                running = (rt.processTap?.isRunning == true)
             }
-            stateLock.unlock()
+            result[rt.channelID] = ChannelRuntimeStatus(
+                sourceRunning: running,
+                ioCallbacks: rt.ioCallbackCount,
+                activeBufferFrames: rt.activeBufferFrames,
+                sampleRate: rt.activeSampleRate
+            )
         }
         return result
     }

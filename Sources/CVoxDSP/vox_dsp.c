@@ -532,7 +532,7 @@ void vox_dsp_process_stereo(VoxChannelDSP *d, float *left, float *right, uint32_
                 }
             }
 
-            // 5. Split-Band Vocal De-Esser
+            // 5. Split-Band Vocal De-Esser (phase-coherent dynamic subtraction — zero biquad zipper noise!)
             if (d->cur.deesser_enabled) {
                 float sl = l, sr_s = r;
                 biquad_process_stereo(&d->deess_detect, &sl, &sr_s);
@@ -541,19 +541,18 @@ void vox_dsp_process_stereo(VoxChannelDSP *d, float *left, float *right, uint32_
                 d->deess_env = sib + (d->deess_env - sib) * dc;
                 float sib_db = lin_to_db(d->deess_env);
                 float over = sib_db - d->cur.deesser_threshold_db;
-                float cut_db = 0.0f;
+                float target_cut_db = 0.0f;
                 if (over > 0.0f) {
-                    cut_db = clampf(over * 0.75f, 0.0f, d->cur.deesser_max_cut_db);
+                    target_cut_db = clampf(over * 0.75f, 0.0f, d->cur.deesser_max_cut_db);
                 }
-                if (fabsf(cut_db - d->deess_last_cut_db) > 0.25f) {
-                    biquad_set_eq(&d->deess_cut, d->sample_rate, VOX_EQ_PEAK,
-                                  d->cur.deesser_freq_hz, -cut_db, 2.0);
-                    d->deess_last_cut_db = cut_db;
+                float cut_coeff = target_cut_db > d->deess_last_cut_db ? deess_atk : deess_rel;
+                d->deess_last_cut_db = target_cut_db + (d->deess_last_cut_db - target_cut_db) * cut_coeff;
+                if (d->deess_last_cut_db > 0.05f) {
+                    float att = 1.0f - db_to_lin(-d->deess_last_cut_db);
+                    l -= sl * att;
+                    r -= sr_s * att;
                 }
-                if (d->deess_last_cut_db > 0.1f) {
-                    biquad_process_stereo(&d->deess_cut, &l, &r);
-                }
-                if (cut_db > max_deess_gr) max_deess_gr = cut_db;
+                if (d->deess_last_cut_db > max_deess_gr) max_deess_gr = d->deess_last_cut_db;
             }
 
             // 6. Soft-Knee Broadcast Vocal Compressor
@@ -696,7 +695,7 @@ float vox_dsp_eq_magnitude_db(const VoxDSPParams *params, double sample_rate, fl
 }
 
 // ---------------------------------------------------------------------------
-// Lock-Free Power-of-2 Stereo SPSC Ring Buffer
+// Lock-Free Power-of-2 Stereo SPSC Ring Buffer with Elastic Drift Compensation
 // ---------------------------------------------------------------------------
 struct VoxRingBuffer {
     uint32_t mask;
@@ -705,6 +704,15 @@ struct VoxRingBuffer {
     float *right;
     _Atomic uint32_t write_pos;
     _Atomic uint32_t read_pos;
+    // Consumer-only adaptive resampling & anti-click state
+    bool primed;
+    double frac_pos;
+    float smooth_ratio;
+    float last_l;
+    float last_r;
+    uint32_t fade_in_rem;
+    _Atomic uint32_t underruns;
+    _Atomic uint32_t overruns;
 };
 
 static uint32_t next_pow2(uint32_t v) {
@@ -726,6 +734,13 @@ VoxRingBuffer *vox_ring_create(uint32_t capacity_frames) {
     }
     atomic_store(&rb->write_pos, 0);
     atomic_store(&rb->read_pos, 0);
+    rb->primed = false;
+    rb->frac_pos = 0.0;
+    rb->smooth_ratio = 1.0f;
+    rb->last_l = rb->last_r = 0.0f;
+    rb->fade_in_rem = 0;
+    atomic_store(&rb->underruns, 0);
+    atomic_store(&rb->overruns, 0);
     return rb;
 }
 
@@ -740,6 +755,18 @@ void vox_ring_clear(VoxRingBuffer *rb) {
     if (!rb) return;
     uint32_t w = atomic_load_explicit(&rb->write_pos, memory_order_acquire);
     atomic_store_explicit(&rb->read_pos, w, memory_order_release);
+    rb->primed = false;
+    rb->frac_pos = 0.0;
+    rb->smooth_ratio = 1.0f;
+    rb->last_l = rb->last_r = 0.0f;
+}
+
+uint32_t vox_ring_underruns(const VoxRingBuffer *rb) {
+    return rb ? atomic_load_explicit(&rb->underruns, memory_order_relaxed) : 0;
+}
+
+uint32_t vox_ring_overruns(const VoxRingBuffer *rb) {
+    return rb ? atomic_load_explicit(&rb->overruns, memory_order_relaxed) : 0;
 }
 
 uint32_t vox_ring_available_read(const VoxRingBuffer *rb) {
@@ -798,4 +825,93 @@ uint32_t vox_ring_read_add(VoxRingBuffer *rb, float *left, float *right, uint32_
     }
     atomic_store_explicit(&rb->read_pos, r + to_read, memory_order_release);
     return to_read;
+}
+
+uint32_t vox_ring_read_add_adaptive(VoxRingBuffer *rb, float *left, float *right, uint32_t frames, float gain_l, float gain_r, uint32_t target_fill) {
+    if (!rb || !left || !right || frames == 0) return 0;
+    if (target_fill < 128) target_fill = 128;
+    if (target_fill > rb->capacity / 4) target_fill = rb->capacity / 4;
+
+    uint32_t w = atomic_load_explicit(&rb->write_pos, memory_order_acquire);
+    uint32_t r = atomic_load_explicit(&rb->read_pos, memory_order_relaxed);
+    uint32_t avail = w - r;
+
+    // If producer filled far ahead while consumer was paused, trim cleanly back to target_fill
+    uint32_t max_allowed = target_fill * 4 + frames * 2;
+    if (avail > max_allowed) {
+        r = w - target_fill;
+        avail = target_fill;
+        rb->frac_pos = 0.0;
+        rb->fade_in_rem = 32;
+        atomic_fetch_add_explicit(&rb->overruns, 1u, memory_order_relaxed);
+    }
+
+    // Prime jitter cushion before releasing audio (prevents 0-frame underrun buzz between USB clocks)
+    if (!rb->primed) {
+        if (avail < target_fill) {
+            for (uint32_t i = 0; i < frames; i++) {
+                rb->last_l *= 0.92f;
+                rb->last_r *= 0.92f;
+                left[i]  += rb->last_l * gain_l;
+                right[i] += rb->last_r * gain_r;
+            }
+            atomic_store_explicit(&rb->read_pos, r, memory_order_release);
+            return 0;
+        }
+        rb->primed = true;
+        rb->frac_pos = 0.0;
+        rb->smooth_ratio = 1.0f;
+        rb->fade_in_rem = 32;
+    }
+
+    // Gentle PI clock-drift micro-trim (±0.4% max = inaudible, locks read/write clocks smoothly)
+    float err = (float)((int32_t)avail - (int32_t)target_fill);
+    float desired = clampf(1.0f + err * 0.00004f, 0.996f, 1.004f);
+    rb->smooth_ratio = rb->smooth_ratio * 0.96f + desired * 0.04f;
+    double step = (double)rb->smooth_ratio;
+    double pos = rb->frac_pos;
+    uint32_t consumed = 0;
+
+    for (uint32_t i = 0; i < frames; i++) {
+        uint32_t ipos = (uint32_t)pos;
+        if (r + ipos + 1u >= w) {
+            // Smooth underrun decay (zero hard step click) and re-prime cushion
+            rb->primed = false;
+            atomic_fetch_add_explicit(&rb->underruns, 1u, memory_order_relaxed);
+            for (uint32_t j = i; j < frames; j++) {
+                rb->last_l *= 0.92f;
+                rb->last_r *= 0.92f;
+                left[j]  += rb->last_l * gain_l;
+                right[j] += rb->last_r * gain_r;
+            }
+            r += ipos;
+            pos = 0.0;
+            consumed = i;
+            atomic_store_explicit(&rb->read_pos, r, memory_order_release);
+            rb->frac_pos = pos;
+            return consumed;
+        }
+        float frac = (float)(pos - (double)ipos);
+        uint32_t idx0 = (r + ipos) & rb->mask;
+        uint32_t idx1 = (r + ipos + 1u) & rb->mask;
+        float sL = rb->left[idx0]  + (rb->left[idx1]  - rb->left[idx0])  * frac;
+        float sR = rb->right[idx0] + (rb->right[idx1] - rb->right[idx0]) * frac;
+        if (rb->fade_in_rem > 0) {
+            float fade = 1.0f - ((float)rb->fade_in_rem / 32.0f);
+            sL *= fade;
+            sR *= fade;
+            rb->fade_in_rem--;
+        }
+        rb->last_l = sL;
+        rb->last_r = sR;
+        left[i]  += sL * gain_l;
+        right[i] += sR * gain_r;
+        pos += step;
+        consumed++;
+    }
+
+    uint32_t adv = (uint32_t)pos;
+    rb->frac_pos = pos - (double)adv;
+    atomic_store_explicit(&rb->read_pos, r + adv, memory_order_release);
+    return consumed;
 }
