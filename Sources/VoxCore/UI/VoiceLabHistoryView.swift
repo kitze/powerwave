@@ -1,5 +1,52 @@
 import SwiftUI
 
+private struct PresetPillFlowLayout: Layout {
+    var horizontalSpacing: CGFloat = 6
+    var verticalSpacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var rowWidth: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var totalHeight: CGFloat = 0
+        var maxRowWidth: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if rowWidth > 0 && rowWidth + horizontalSpacing + size.width > maxWidth {
+                maxRowWidth = max(maxRowWidth, rowWidth)
+                totalHeight += rowHeight + verticalSpacing
+                rowWidth = size.width
+                rowHeight = size.height
+            } else {
+                rowWidth = rowWidth == 0 ? size.width : rowWidth + horizontalSpacing + size.width
+                rowHeight = max(rowHeight, size.height)
+            }
+        }
+        maxRowWidth = max(maxRowWidth, rowWidth)
+        totalHeight += rowHeight
+        return CGSize(width: maxWidth.isFinite ? maxWidth : maxRowWidth, height: totalHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX
+        var y = bounds.minY
+        var rowHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > bounds.minX && x + size.width > bounds.maxX {
+                x = bounds.minX
+                y += rowHeight + verticalSpacing
+                rowHeight = 0
+            }
+            subview.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+            x += size.width + horizontalSpacing
+            rowHeight = max(rowHeight, size.height)
+        }
+    }
+}
+
 private struct RecordElapsedLabel: View {
     @ObservedObject var telemetry: VoiceLabTelemetry
     let duration: Double
@@ -506,38 +553,30 @@ public struct VoiceLabHistoryView: View {
                 .help("Copy these audition DSP & Voice Isolation settings directly to your live mic (keeps faders & monitor tap mode)")
             }
 
-            // Row 2: Full-width scrollable preset pill strip with subtle edge fade
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(state.allPresets()) { preset in
-                        let selected = state.voiceLabAuditionPresetName == preset.name
-                        Button {
-                            state.selectAuditionPreset(preset)
-                            if state.voiceLabPlaybackSlot != .takeAAudition {
-                                state.switchVoiceLabSlotLive(.takeAAudition)
-                            }
-                        } label: {
-                            Text(preset.name.replacingOccurrences(of: "SM7B ", with: ""))
-                                .font(.system(size: 11, weight: selected ? .semibold : .medium))
-                                .foregroundColor(selected ? Theme.windowBg : Theme.text0)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 4.5)
-                                .background(selected ? Theme.cyan : Theme.controlSurface, in: Capsule())
+            // Row 2: Wrapping flow grid so every preset pill is always 100% visible with zero right-edge clipping
+            PresetPillFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+                ForEach(state.allPresets()) { preset in
+                    let selected = state.voiceLabAuditionPresetName == preset.name
+                    let chipLabel = preset.name
+                        .replacingOccurrences(of: "SM7B ", with: "")
+                        .replacingOccurrences(of: " Hardware Chain", with: "")
+                    Button {
+                        state.selectAuditionPreset(preset)
+                        if state.voiceLabPlaybackSlot != .takeAAudition {
+                            state.switchVoiceLabSlotLive(.takeAAudition)
                         }
-                        .buttonStyle(.plain)
-                        .help("Re-process this take's raw.wav live through '\(preset.name)'")
+                    } label: {
+                        Text(chipLabel)
+                            .font(.system(size: 10.5, weight: selected ? .semibold : .medium))
+                            .foregroundColor(selected ? Theme.windowBg : Theme.text0)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4.5)
+                            .background(selected ? Theme.cyan : Theme.controlSurface, in: Capsule())
                     }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .help("Re-process this take's raw.wav live through '\(preset.name)'")
                 }
-                .padding(.trailing, 18)
-            }
-            .overlay(alignment: .trailing) {
-                LinearGradient(
-                    colors: [Theme.raisedSurface.opacity(0), Theme.raisedSurface],
-                    startPoint: .leading,
-                    endPoint: .trailing
-                )
-                .frame(width: 20)
-                .allowsHitTesting(false)
             }
 
             // Row 3: 5 Compact Audition Knobs + ANE Toggle + Live Audition Meters
@@ -698,22 +737,20 @@ public struct VoiceLabHistoryView: View {
     }
 
     private func metricRow(_ label: String, m: VoiceLabChannelMetrics, color: Color) -> some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             Text(label)
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundColor(color)
                 .frame(width: 56, alignment: .leading)
-            ScrollView(.horizontal, showsIndicators: false) {
-                Text(String(
-                    format: "LUFS %.1f  ·  TP %.1f  ·  Pk %.1f  ·  SNR %.0fdB  ·  <70Hz %.1f%%",
-                    m.integratedLufs, m.truePeakDbTP, m.peakDb, m.snrDb, m.sub70HzPct
-                ))
-                .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                .foregroundColor(Theme.text1)
-                .monospacedDigit()
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-            }
+            Text(String(
+                format: "LUFS %.1f · TP %.1f · Pk %.1f · SNR %.0fdB · <70Hz %.0f%%",
+                m.integratedLufs, m.truePeakDbTP, m.peakDb, m.snrDb, m.sub70HzPct
+            ))
+            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+            .foregroundColor(Theme.text1)
+            .monospacedDigit()
+            .lineLimit(1)
+            .minimumScaleFactor(0.85)
             Spacer(minLength: 0)
         }
     }
