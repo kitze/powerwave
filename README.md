@@ -1,15 +1,40 @@
-# PowerWave
+Apple Silicon native (**macOS 15+**), ~30 MB RAM, **3.7 ms Monitor latency** at `48 kHz / 64 frames`, custom CoreAudio HAL virtual driver, lock-free C11 DSP, AU/VST3 hosting, and a **50-tool MCP server** — built to replace Elgato Wave Link.
 
-Native macOS studio audio mixer and vocal chain replacing Elgato Wave Link — built with **Swift 6**, **lock-free C11 DSP**, a **custom CoreAudio HAL virtual driver**, a **C++17 VST3 host**, **native CoreAudio Process Taps**, and a **50-tool MCP server**.
+[**Website**](https://kitze.io/p/powerwave) · [**Download macOS DMG (Apple Silicon)**](https://releaseflow.net/kitze/powerwave/download/darwin?arch=arm64) · [**Releases & Appcast**](https://releaseflow.net/kitze/powerwave)
 
-Apple Silicon native (**macOS 15+**), ~30 MB RAM, and **3.7 ms Monitor latency** at `48 kHz / 64 frames` (`2.67 ms` raw round-trip + `1.0 ms` ClipGuard limiter lookahead).
+![PowerWave Studio — frameless Liquid Glass × GarageBand mixer at 48 kHz / 3.7 ms with Shure SM7B, Scarlett 4i4, live FFT spectrum, and Voice Isolation](docs/screenshots/studio.png)
 
----
+## Screenshots
 
-## Download
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/chain.png" alt="PowerWave 8-Stage Signal Chain with pro-audio glyphs, live GR meters, expanded Compressor, and active AU/VST3 plugin slots"><br>
+      <strong>8-Stage Signal Chain</strong> — collapsible DSP stages with pro-audio glyphs, live GR meters, and AU/VST3 slots.
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/voicelab.png" alt="PowerWave Voice Lab with persistent 24-bit WAV takes, synchronized dual waveforms, and live preset auditioning"><br>
+      <strong>Voice Lab</strong> — persistent 24-bit WAV takes, synchronized dual waveforms, and live preset auditioning.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/mic-picker.png" alt="PowerWave Microphone Library featuring 20 transparent studio mic cutouts and auto-detected Scarlett 4i4 interface"><br>
+      <strong>20-Mic &amp; 20-Interface Library</strong> — transparent studio hardware cutouts with USB/CoreAudio auto-detection.
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/add-channel.png" alt="PowerWave Add Channel sheet combining multiple apps into a single dual-mix Process Tap strip with real macOS app icons"><br>
+      <strong>Multi-App Process Taps</strong> — combine multiple apps into one dual-mix channel strip with real macOS app icons.
+    </td>
+  </tr>
+</table>
 
-- **Latest macOS (Apple Silicon) DMG:** [releaseflow.net/kitze/powerwave/download/darwin?arch=arm64](https://releaseflow.net/kitze/powerwave/download/darwin?arch=arm64)
-- **Releases & Appcast:** [releaseflow.net/kitze/powerwave](https://releaseflow.net/kitze/powerwave)
+<details>
+<summary><strong>3-Step Hardware Setup Wizard</strong></summary>
+
+![PowerWave 3-Step Hardware Setup Wizard showing auto-detected Focusrite Scarlett 4i4 (3rd Gen), channel jack, monitor output, and interface picker](docs/screenshots/setup-wizard.png)
+
+</details>
 
 ---
 
