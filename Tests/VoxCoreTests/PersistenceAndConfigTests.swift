@@ -311,4 +311,33 @@ final class PersistenceAndConfigTests: XCTestCase {
         XCTAssertTrue(migrated.launchAtLogin)
         XCTAssertFalse(migrated.autoCheckUpdates)
     }
+
+    @MainActor
+    func testUnifiedMonitorLatencyAlignment() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("voxcore-latency-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+
+        let state = AppState(dataDirectoryOverride: tmp, startEngineAndServer: false)
+        XCTAssertEqual(state.bufferFrames, 64)
+        XCTAssertEqual(state.sampleRate, 48000, accuracy: 0.1)
+        XCTAssertEqual(state.latencyMs, 3.67, accuracy: 0.02)
+
+        let mic = try XCTUnwrap(state.channels.first(where: { $0.kind.isHardware }))
+        let breakdown = state.buildLatencyBreakdownDict(for: mic)
+        let monMs = try XCTUnwrap(breakdown["monitorTotalMs"] as? Double)
+        XCTAssertEqual(state.latencyMs, monMs, accuracy: 0.001)
+
+        var rawMic = mic
+        rawMic.monitorTapMode = .raw
+        state.channelDidMutate(rawMic)
+        XCTAssertEqual(state.latencyMs, 2.67, accuracy: 0.02)
+
+        var dspMic = state.channels[0]
+        dspMic.monitorTapMode = .dspOnly
+        state.channelDidMutate(dspMic)
+        state.setBufferFrames(128)
+        XCTAssertEqual(state.latencyMs, 6.33, accuracy: 0.02)
+    }
 }

@@ -55,7 +55,7 @@ public final class AppState: ObservableObject {
     @Published public var inputDevices: [CoreAudioDeviceInfo] = []
     @Published public var outputDevices: [CoreAudioDeviceInfo] = []
     @Published public var monitorOutputUID: String = ""
-    @Published public var bufferFrames: UInt32 = 128
+    @Published public var bufferFrames: UInt32 = 64
     @Published public var sampleRate: Double = 48000
 
     @Published public var monitorMasterVolume: Float = 1.0
@@ -74,7 +74,7 @@ public final class AppState: ObservableObject {
 
     @Published public var driverLoaded: Bool = false
     @Published public var driverStatus: DriverStatus = .notInstalled(bundled: nil)
-    @Published public var latencyMs: Double = 5.3
+    @Published public var latencyMs: Double = 3.67
     @Published public var apiPort: UInt16 = VoxCoreStorage.defaultControlPort
     @Published public var wsClientsCount: Int = 0
 
@@ -184,6 +184,7 @@ public final class AppState: ObservableObject {
         }
 
         engine.setSampleRate(sampleRate)
+        refreshDisplayedLatency()
 
         engine.onHardwareTopologyChanged = { [weak self] serviceRestarted in
             Task { @MainActor [weak self] in
@@ -213,6 +214,7 @@ public final class AppState: ObservableObject {
         guard allowed.contains(rate) else { return }
         sampleRate = rate
         engine.setSampleRate(rate)
+        refreshDisplayedLatency()
         saveConfiguration()
         startEngine(forceRestart: true)
         server.broadcastState()
@@ -366,8 +368,17 @@ public final class AppState: ObservableObject {
         }
     }
 
+    public func refreshDisplayedLatency() {
+        if let mic = primaryHardwareChannel() {
+            let breakdown = engine.latencyBreakdown(forChannel: mic.id, channelModel: mic, bufferFramesOverride: bufferFrames)
+            latencyMs = breakdown.monitorTotalMs
+        } else {
+            latencyMs = (Double(bufferFrames) / max(8000.0, sampleRate)) * 1000.0 * 2.0
+        }
+    }
+
     public func buildLatencyBreakdownDict(for ch: ChannelModel) -> [String: Any] {
-        let b = engine.latencyBreakdown(forChannel: ch.id, channelModel: ch)
+        let b = engine.latencyBreakdown(forChannel: ch.id, channelModel: ch, bufferFramesOverride: bufferFrames)
         return [
             "channelId": b.channelID,
             "monitorTapMode": b.monitorTapMode.rawValue,
@@ -584,7 +595,6 @@ public final class AppState: ObservableObject {
             eng.updateMasters(monVol: monV, strVol: strV, mfxVol: mfxV, monMute: monM, strMute: strM, mfxMute: mfxM)
             eng.startOutputs(monitorUID: monUID, bufferFrames: bf, forceRestart: forceRestart)
             let loaded = DriverInstaller.isDriverLoadedInCoreAudio
-            let lat = eng.estimatedLatencyMs
             var errs = eng.channelErrors
             if micDenied {
                 for ch in chs where ch.kind.isHardware {
@@ -594,7 +604,7 @@ public final class AppState: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
                 self.driverLoaded = loaded
-                self.latencyMs = lat
+                self.refreshDisplayedLatency()
                 self.channelErrors = errs
                 self.server.broadcastState()
             }
@@ -607,6 +617,7 @@ public final class AppState: ObservableObject {
         }
         engine.updateChannel(ch)
         channelErrors = engine.channelErrors
+        refreshDisplayedLatency()
         scheduleConfigurationSave()
         if liveDrag {
             scheduleStateBroadcast()
@@ -643,6 +654,7 @@ public final class AppState: ObservableObject {
 
     public func setBufferFrames(_ frames: UInt32) {
         bufferFrames = frames
+        refreshDisplayedLatency()
         startEngine(forceRestart: true)
         saveConfiguration()
         server.broadcastState()
@@ -2083,7 +2095,7 @@ public struct MainConsoleView: View {
         ScrollView(.horizontal, showsIndicators: true) {
             HStack(spacing: 6) {
                 ForEach($state.channels) { $ch in
-                    let breakdown = state.engine.latencyBreakdown(forChannel: ch.id, channelModel: ch)
+                    let breakdown = state.engine.latencyBreakdown(forChannel: ch.id, channelModel: ch, bufferFramesOverride: state.bufferFrames)
                     ChannelStripView(
                         channel: $ch,
                         meters: state.meters,

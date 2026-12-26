@@ -471,7 +471,7 @@ final class ChannelRuntime {
 /// Master low-latency CoreAudio mixing & routing engine
 public final class VoxAudioEngine {
     public let voiceLab = VoiceLabRecorder()
-    public private(set) var bufferFrames: UInt32 = 128
+    public private(set) var bufferFrames: UInt32 = 64
     public private(set) var sampleRate: Double = 48000
     public private(set) var isMonitorRunning: Bool = false
     public private(set) var isMicFXDriverConnected: Bool = false
@@ -784,12 +784,12 @@ public final class VoxAudioEngine {
         return out
     }
 
-    public func latencyBreakdown(forChannel channelID: String, channelModel: ChannelModel? = nil) -> ChannelLatencyBreakdown {
+    public func latencyBreakdown(forChannel channelID: String, channelModel: ChannelModel? = nil, bufferFramesOverride: UInt32? = nil) -> ChannelLatencyBreakdown {
         let rt = stateLock.withLock { runtimes.first { $0.channelID == channelID } }
         let model = channelModel ?? rt?.model
         let mode = model?.monitorTapMode ?? .dspOnly
         let sr = rt?.activeSampleRate ?? sampleRate
-        let bf = rt?.activeBufferFrames ?? bufferFrames
+        let bf = rt?.activeBufferFrames ?? bufferFramesOverride ?? bufferFrames
         let roundTripMs = (Double(bf) / max(8000.0, sr)) * 1000.0 * 2.0
         let dspEnabled = !(model?.dsp.bypassAll ?? true)
         let limEnabled = (model?.dsp.limiterEnabled ?? false) && dspEnabled
