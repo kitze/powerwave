@@ -80,13 +80,89 @@ public enum HardwareInputMode: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+public struct TappedApp: Codable, Equatable, Hashable, Identifiable {
+    public var id: String { bundleID }
+    public var bundleID: String
+    public var appName: String
+
+    public init(bundleID: String, appName: String) {
+        self.bundleID = bundleID
+        self.appName = appName
+    }
+}
+
 public enum ChannelKind: Codable, Equatable {
     case hardwareInput(deviceUID: String, inputMode: HardwareInputMode)
-    case appTap(bundleID: String, appName: String)
+    case appTap(apps: [TappedApp])
+
+    public static func singleAppTap(bundleID: String, appName: String) -> ChannelKind {
+        .appTap(apps: [TappedApp(bundleID: bundleID, appName: appName)])
+    }
 
     public var isHardware: Bool {
         if case .hardwareInput = self { return true }
         return false
+    }
+
+    public var tappedApps: [TappedApp] {
+        if case .appTap(let apps) = self { return apps }
+        return []
+    }
+
+    public var tappedBundleIDs: [String] {
+        tappedApps.map(\.bundleID)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case hardwareInput
+        case appTap
+    }
+
+    private enum HardwareKeys: String, CodingKey {
+        case deviceUID
+        case inputMode
+    }
+
+    private enum AppTapKeys: String, CodingKey {
+        case apps
+        case bundleID
+        case appName
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        if let hw = try? container.nestedContainer(keyedBy: HardwareKeys.self, forKey: .hardwareInput) {
+            let uid = try hw.decode(String.self, forKey: .deviceUID)
+            let mode = try hw.decode(HardwareInputMode.self, forKey: .inputMode)
+            self = .hardwareInput(deviceUID: uid, inputMode: mode)
+            return
+        }
+        let tap = try container.nestedContainer(keyedBy: AppTapKeys.self, forKey: .appTap)
+        if let apps = try tap.decodeIfPresent([TappedApp].self, forKey: .apps), !apps.isEmpty {
+            var seen = Set<String>()
+            self = .appTap(apps: apps.filter { !$0.bundleID.isEmpty && seen.insert($0.bundleID).inserted })
+            return
+        }
+        let bid = try tap.decode(String.self, forKey: .bundleID)
+        let name = try tap.decodeIfPresent(String.self, forKey: .appName) ?? bid
+        self = .appTap(apps: [TappedApp(bundleID: bid, appName: name)])
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .hardwareInput(let uid, let mode):
+            var hw = container.nestedContainer(keyedBy: HardwareKeys.self, forKey: .hardwareInput)
+            try hw.encode(uid, forKey: .deviceUID)
+            try hw.encode(mode, forKey: .inputMode)
+        case .appTap(let apps):
+            var tap = container.nestedContainer(keyedBy: AppTapKeys.self, forKey: .appTap)
+            try tap.encode(apps, forKey: .apps)
+            if let first = apps.first {
+                try tap.encode(first.bundleID, forKey: .bundleID)
+                try tap.encode(first.appName, forKey: .appName)
+            }
+        }
     }
 }
 
@@ -245,12 +321,15 @@ public struct ChannelModel: Codable, Identifiable, Equatable {
     public var streamVolume: Float = 1.0
     public var micFXVolume: Float = 0.0
     public var linkMonitorStream: Bool = true
+    /// Relative offset locked when Link is toggled ON: streamDb - monitorDb
+    public var linkOffsetDb: Float = 0.0
 
     public var mutedMonitor: Bool = false
     public var mutedStream: Bool = false
     public var mutedMicFX: Bool = false
     public var solo: Bool = false
     public var monitorTapMode: MonitorTapMode = .dspOnly
+    public var micProfileID: String? = nil
 
     // Apple Neural Engine Voice Isolation (AUSoundIsolation)
     public var voiceIsolationEnabled: Bool = false
@@ -264,7 +343,8 @@ public struct ChannelModel: Codable, Identifiable, Equatable {
         name: String,
         kind: ChannelKind,
         sfSymbol: String,
-        accentHex: String
+        accentHex: String,
+        micProfileID: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -272,12 +352,13 @@ public struct ChannelModel: Codable, Identifiable, Equatable {
         self.sfSymbol = sfSymbol
         self.accentHex = accentHex
         self.monitorTapMode = kind.isHardware ? .dspOnly : .full
+        self.micProfileID = micProfileID
     }
 
     enum CodingKeys: String, CodingKey {
         case id, name, kind, sfSymbol, accentHex
-        case monitorVolume, streamVolume, micFXVolume, linkMonitorStream
-        case mutedMonitor, mutedStream, mutedMicFX, solo, monitorTapMode
+        case monitorVolume, streamVolume, micFXVolume, linkMonitorStream, linkOffsetDb
+        case mutedMonitor, mutedStream, mutedMicFX, solo, monitorTapMode, micProfileID
         case voiceIsolationEnabled, voiceIsolationStrength
         case dsp, fxSlots
     }
@@ -293,24 +374,54 @@ public struct ChannelModel: Codable, Identifiable, Equatable {
         streamVolume = try c.decodeIfPresent(Float.self, forKey: .streamVolume) ?? 1.0
         micFXVolume = try c.decodeIfPresent(Float.self, forKey: .micFXVolume) ?? 0.0
         linkMonitorStream = try c.decodeIfPresent(Bool.self, forKey: .linkMonitorStream) ?? false
+        if let decodedOffset = try c.decodeIfPresent(Float.self, forKey: .linkOffsetDb) {
+            linkOffsetDb = decodedOffset
+        } else if linkMonitorStream {
+            linkOffsetDb = Self.effectiveGainDb(streamVolume) - Self.effectiveGainDb(monitorVolume)
+        } else {
+            linkOffsetDb = 0.0
+        }
         mutedMonitor = try c.decodeIfPresent(Bool.self, forKey: .mutedMonitor) ?? false
         mutedStream = try c.decodeIfPresent(Bool.self, forKey: .mutedStream) ?? false
         mutedMicFX = try c.decodeIfPresent(Bool.self, forKey: .mutedMicFX) ?? false
         solo = try c.decodeIfPresent(Bool.self, forKey: .solo) ?? false
         monitorTapMode = try c.decodeIfPresent(MonitorTapMode.self, forKey: .monitorTapMode) ?? (kind.isHardware ? .dspOnly : .full)
+        let decodedMicID = try c.decodeIfPresent(String.self, forKey: .micProfileID)
+        if let decodedMicID = decodedMicID, !decodedMicID.isEmpty {
+            micProfileID = decodedMicID
+        } else if kind.isHardware && name.localizedCaseInsensitiveContains("SM7B") {
+            micProfileID = "shure-sm7b"
+        } else {
+            micProfileID = nil
+        }
         voiceIsolationEnabled = try c.decodeIfPresent(Bool.self, forKey: .voiceIsolationEnabled) ?? false
         voiceIsolationStrength = try c.decodeIfPresent(Float.self, forKey: .voiceIsolationStrength) ?? 0.65
         dsp = try c.decodeIfPresent(DSPSettingsModel.self, forKey: .dsp) ?? DSPSettingsModel()
         fxSlots = try c.decodeIfPresent([FXSlotModel].self, forKey: .fxSlots) ?? []
     }
 
+    public static let minActiveGainDb: Float = -60.0
+    public static let maxGainDb: Float = 20.0 * log10f(1.5)
+
     public static func linearToDb(_ v: Float) -> Float {
         v <= 0.0001 ? -96.0 : 20.0 * log10f(v)
     }
 
+    public static func effectiveGainDb(_ linear: Float) -> Float {
+        if linear <= 0.001 { return minActiveGainDb }
+        return max(minActiveGainDb, min(maxGainDb, 20.0 * log10f(linear)))
+    }
+
     public static func dbToLinear(_ db: Float) -> Float {
-        if db <= -60.0 { return 0.0 }
+        if db <= minActiveGainDb { return 0.0 }
         return max(0.0, min(1.5, powf(10.0, db / 20.0)))
+    }
+
+    public mutating func setLinkMonitorStream(_ linked: Bool) {
+        if linked && !linkMonitorStream {
+            linkOffsetDb = Self.effectiveGainDb(streamVolume) - Self.effectiveGainDb(monitorVolume)
+        }
+        linkMonitorStream = linked
     }
 
     public func gainDb(for bus: BusID) -> Float {
@@ -334,12 +445,30 @@ public struct ChannelModel: Codable, Identifiable, Equatable {
         switch bus {
         case .monitor:
             monitorVolume = clamped
-            if linkMonitorStream { streamVolume = clamped }
+            if linkMonitorStream {
+                let targetDb = Self.effectiveGainDb(clamped) + linkOffsetDb
+                streamVolume = Self.dbToLinear(targetDb)
+            }
         case .stream:
             streamVolume = clamped
-            if linkMonitorStream { monitorVolume = clamped }
+            if linkMonitorStream {
+                let targetDb = Self.effectiveGainDb(clamped) - linkOffsetDb
+                monitorVolume = Self.dbToLinear(targetDb)
+            }
         case .micFX:
             micFXVolume = clamped
+        }
+    }
+
+    public mutating func setVolumeIndependent(_ value: Float, for bus: BusID) {
+        let clamped = max(0.0, min(1.5, value))
+        switch bus {
+        case .monitor: monitorVolume = clamped
+        case .stream:  streamVolume = clamped
+        case .micFX:   micFXVolume = clamped
+        }
+        if linkMonitorStream && (bus == .monitor || bus == .stream) {
+            linkOffsetDb = Self.effectiveGainDb(streamVolume) - Self.effectiveGainDb(monitorVolume)
         }
     }
 

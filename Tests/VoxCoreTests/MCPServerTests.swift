@@ -68,10 +68,10 @@ final class MCPServerTests: XCTestCase {
         let unk = try await rpc(["jsonrpc": "2.0", "id": 3, "method": "bogus/method"])
         XCTAssertEqual((unk?["error"] as? [String: Any])?["code"] as? Int, -32601)
 
-        // tools/list returns >= 45 complete schemas
+        // tools/list returns >= 47 complete schemas
         let listResp = try await rpc(["jsonrpc": "2.0", "id": 4, "method": "tools/list"])
         let tools = try XCTUnwrap((listResp?["result"] as? [String: Any])?["tools"] as? [[String: Any]])
-        XCTAssertGreaterThanOrEqual(tools.count, 45)
+        XCTAssertGreaterThanOrEqual(tools.count, 47)
         for t in tools {
             XCTAssertNotNil(t["name"] as? String)
             XCTAssertNotNil(t["description"] as? String)
@@ -182,6 +182,64 @@ final class MCPServerTests: XCTestCase {
         let updatedParam = try XCTUnwrap(setRes["parameter"] as? [String: Any])
         XCTAssertEqual(try XCTUnwrap(updatedParam["value"] as? Double), 64.0, accuracy: 0.2)
         iso.unload()
+    }
+
+    func testMCPV14RelativeLinkMultiAppAndMicrophoneLibrary() async throws {
+        // 1. Microphone library list & select
+        let (mics, e1) = try await callTool("list_microphones")
+        XCTAssertFalse(e1)
+        XCTAssertEqual(mics["count"] as? Int, 20)
+
+        let (selRes, e2) = try await callTool("select_microphone", args: [
+            "micId": "ev-re20",
+            "applyPreset": true
+        ])
+        XCTAssertFalse(e2)
+        XCTAssertEqual(selRes["micProfileId"] as? String, "ev-re20")
+        XCTAssertEqual(state.channels[0].micProfileID, "ev-re20")
+        XCTAssertEqual(state.channels[0].dsp.hpfFreqHz, 75, accuracy: 0.1)
+
+        // 2. Multi-app channel create & update via bundleIds
+        let (addRes, e3) = try await callTool("add_channel", args: [
+            "kind": "appTap",
+            "name": "Music",
+            "bundleIds": ["com.spotify.client", "com.apple.Music"]
+        ])
+        XCTAssertFalse(e3)
+        let cid = try XCTUnwrap(addRes["channelId"] as? String)
+        XCTAssertEqual(addRes["bundleIDs"] as? [String], ["com.spotify.client", "com.apple.Music"])
+
+        let (updRes, e4) = try await callTool("update_channel_routing", args: [
+            "channelId": cid,
+            "bundleIds": ["com.spotify.client", "com.apple.Music", "com.google.Chrome"]
+        ])
+        XCTAssertFalse(e4)
+        XCTAssertEqual((updRes["bundleIDs"] as? [String])?.count, 3)
+
+        // 3. Relative-delta link/unlink via set_channel_mix
+        let (_, e5) = try await callTool("set_channel_mix", args: [
+            "channelId": cid,
+            "linkMonitorStream": false,
+            "monitorGainDb": -4.0,
+            "streamGainDb": -10.0
+        ])
+        XCTAssertFalse(e5)
+        let (linked, e6) = try await callTool("set_channel_mix", args: [
+            "channelId": cid,
+            "linkMonitorStream": true
+        ])
+        XCTAssertFalse(e6)
+        XCTAssertEqual(try XCTUnwrap(linked["linkOffsetDb"] as? Double), -6.0, accuracy: 0.1)
+        XCTAssertEqual(try XCTUnwrap(linked["monitorGainDb"] as? Double), -4.0, accuracy: 0.1)
+        XCTAssertEqual(try XCTUnwrap(linked["streamGainDb"] as? Double), -10.0, accuracy: 0.1)
+
+        let (shifted, e7) = try await callTool("set_channel_mix", args: [
+            "channelId": cid,
+            "monitorGainDb": -2.0
+        ])
+        XCTAssertFalse(e7)
+        XCTAssertEqual(try XCTUnwrap(shifted["monitorGainDb"] as? Double), -2.0, accuracy: 0.1)
+        XCTAssertEqual(try XCTUnwrap(shifted["streamGainDb"] as? Double), -8.0, accuracy: 0.1)
     }
 
     func testMCPTokenPersistenceAndPermissions() throws {

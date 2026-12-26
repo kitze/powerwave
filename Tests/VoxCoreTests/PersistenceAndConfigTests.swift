@@ -113,5 +113,137 @@ final class PersistenceAndConfigTests: XCTestCase {
             DriverInstaller.driverStatus(installedPath: v1, bundledPath: v1Same, isLoaded: true),
             .upToDate(version: DriverBundleVersion(shortVersion: "1.0.0", buildVersion: "1"))
         )
+
+        XCTAssertTrue(DriverStatus.notInstalled(bundled: nil).needsAttention)
+        XCTAssertTrue(
+            DriverStatus.updateAvailable(
+                installed: DriverBundleVersion(shortVersion: "1.0.0", buildVersion: "1"),
+                bundled: DriverBundleVersion(shortVersion: "1.4.0", buildVersion: "1.4.0")
+            ).needsAttention
+        )
+        XCTAssertTrue(DriverStatus.installedNotLoaded(version: DriverBundleVersion(shortVersion: "1.0.0", buildVersion: "1")).needsAttention)
+        XCTAssertFalse(DriverStatus.upToDate(version: DriverBundleVersion(shortVersion: "1.4.0", buildVersion: "1.4.0")).needsAttention)
+    }
+
+    func testRelativeDeltaLinkAndUnlinkFaderMath() throws {
+        var ch = ChannelModel(
+            id: "app-test",
+            name: "Music",
+            kind: .singleAppTap(bundleID: "com.spotify.client", appName: "Spotify"),
+            sfSymbol: "music.note",
+            accentHex: "#34D399"
+        )
+        ch.linkMonitorStream = false
+        ch.monitorVolume = ChannelModel.dbToLinear(-6.0)
+        ch.streamVolume = ChannelModel.dbToLinear(-12.0)
+
+        // Enabling link must NOT snap either fader to equal!
+        ch.setLinkMonitorStream(true)
+        XCTAssertEqual(ch.gainDb(for: .monitor), -6.0, accuracy: 0.05)
+        XCTAssertEqual(ch.gainDb(for: .stream), -12.0, accuracy: 0.05)
+        XCTAssertEqual(ch.linkOffsetDb, -6.0, accuracy: 0.05)
+
+        // Moving Monitor UP +3 dB shifts Stream UP +3 dB
+        ch.setGainDb(-3.0, for: .monitor)
+        XCTAssertEqual(ch.gainDb(for: .monitor), -3.0, accuracy: 0.05)
+        XCTAssertEqual(ch.gainDb(for: .stream), -9.0, accuracy: 0.05)
+
+        // Moving Stream DOWN to -20 dB shifts Monitor DOWN to -14 dB
+        ch.setGainDb(-20.0, for: .stream)
+        XCTAssertEqual(ch.gainDb(for: .stream), -20.0, accuracy: 0.05)
+        XCTAssertEqual(ch.gainDb(for: .monitor), -14.0, accuracy: 0.05)
+
+        // Clamping at ceiling preserves stored offset when reversing direction
+        ch.setVolume(1.5, for: .monitor) // +3.52 dB
+        XCTAssertEqual(ch.monitorVolume, 1.5, accuracy: 0.001)
+        XCTAssertEqual(ch.gainDb(for: .stream), ch.gainDb(for: .monitor) - 6.0, accuracy: 0.1)
+        XCTAssertEqual(ch.linkOffsetDb, -6.0, accuracy: 0.05)
+
+        // Moving Stream to ceiling clamps cleanly, then pulling back preserves offset
+        ch.setVolume(1.5, for: .stream)
+        XCTAssertEqual(ch.streamVolume, 1.5, accuracy: 0.001)
+        XCTAssertEqual(ch.monitorVolume, 1.5, accuracy: 0.001)
+        XCTAssertEqual(ch.linkOffsetDb, -6.0, accuracy: 0.05)
+        ch.setGainDb(-10.0, for: .stream)
+        XCTAssertEqual(ch.gainDb(for: .monitor), -4.0, accuracy: 0.05)
+
+        // Unlinking makes both faders independent again
+        ch.setLinkMonitorStream(false)
+        ch.setGainDb(0.0, for: .monitor)
+        XCTAssertEqual(ch.gainDb(for: .stream), -10.0, accuracy: 0.05)
+
+        // Legacy config without linkOffsetDb initializes offset from existing volumes
+        let legacyJSON = """
+        {
+          "id": "legacy",
+          "name": "Legacy",
+          "kind": { "appTap": { "bundleID": "com.apple.Music", "appName": "Apple Music" } },
+          "sfSymbol": "music.note",
+          "accentHex": "#34D399",
+          "monitorVolume": 0.5,
+          "streamVolume": 1.0,
+          "linkMonitorStream": true
+        }
+        """.data(using: .utf8)!
+        let decoded = try JSONDecoder().decode(ChannelModel.self, from: legacyJSON)
+        XCTAssertTrue(decoded.linkMonitorStream)
+        XCTAssertEqual(decoded.linkOffsetDb, 6.02, accuracy: 0.1)
+        XCTAssertEqual(decoded.kind.tappedApps, [TappedApp(bundleID: "com.apple.Music", appName: "Apple Music")])
+    }
+
+    func testMultiAppChannelKindPersistence() throws {
+        let apps = [
+            TappedApp(bundleID: "com.spotify.client", appName: "Spotify"),
+            TappedApp(bundleID: "com.apple.Music", appName: "Apple Music")
+        ]
+        let kind: ChannelKind = .appTap(apps: apps)
+        let encoded = try JSONEncoder().encode(kind)
+        let decoded = try JSONDecoder().decode(ChannelKind.self, from: encoded)
+        XCTAssertEqual(decoded.tappedApps, apps)
+        XCTAssertEqual(decoded.tappedBundleIDs, ["com.spotify.client", "com.apple.Music"])
+    }
+
+    func testMicrophoneLibraryAutoDetectionAndBundledImages() {
+        XCTAssertEqual(MicrophoneLibrary.all.count, 20)
+
+        for mic in MicrophoneLibrary.all {
+            XCTAssertNotNil(MicImageLoader.imageURL(forImageName: mic.imageName), "Missing bundled image for \(mic.id)")
+            XCTAssertNotNil(MicImageLoader.image(forImageName: mic.imageName), "Failed to load image for \(mic.id)")
+        }
+
+        // Exact USB mic detections
+        if case .exactMic(let mv7, _) = MicrophoneLibrary.detect(deviceName: "Shure MV7+") {
+            XCTAssertEqual(mv7.id, "shure-mv7-plus")
+        } else { XCTFail("Expected Shure MV7+ detection") }
+
+        if case .exactMic(let podmicUSB, _) = MicrophoneLibrary.detect(deviceName: "RØDE PodMic USB") {
+            XCTAssertEqual(podmicUSB.id, "rode-podmic-usb")
+        } else { XCTFail("Expected PodMic USB detection") }
+
+        if case .exactMic(let wave3, _) = MicrophoneLibrary.detect(deviceName: "Elgato Wave:3", manufacturer: "Elgato") {
+            XCTAssertEqual(wave3.id, "elgato-wave-3")
+        } else { XCTFail("Expected Wave:3 detection") }
+
+        if case .exactMic(let yeti, _) = MicrophoneLibrary.detect(deviceName: "Yeti Stereo Microphone", manufacturer: "Blue Microphones") {
+            XCTAssertEqual(yeti.id, "blue-yeti")
+        } else { XCTFail("Expected Blue Yeti detection") }
+
+        if case .exactMic(let quad, _) = MicrophoneLibrary.detect(deviceName: "HyperX QuadCast 2") {
+            XCTAssertEqual(quad.id, "hyperx-quadcast-2")
+        } else { XCTFail("Expected HyperX QuadCast 2 detection") }
+
+        // XLR interface detections
+        if case .xlrInterface(let iface, _, _, let suggested) = MicrophoneLibrary.detect(deviceName: "Scarlett 4i4 USB", manufacturer: "Focusrite") {
+            XCTAssertEqual(iface, "Focusrite Scarlett")
+            XCTAssertTrue(suggested.contains("shure-sm7b"))
+        } else { XCTFail("Expected Focusrite Scarlett XLR detection") }
+
+        if case .xlrInterface(let iface, _, _, _) = MicrophoneLibrary.detect(deviceName: "Wave XLR", manufacturer: "Elgato") {
+            XCTAssertEqual(iface, "Elgato Wave XLR")
+        } else { XCTFail("Expected Elgato Wave XLR detection") }
+
+        if case .xlrInterface(let iface, _, _, _) = MicrophoneLibrary.detect(deviceName: "RØDECaster Pro II") {
+            XCTAssertEqual(iface, "RØDECaster")
+        } else { XCTFail("Expected RØDECaster detection") }
     }
 }

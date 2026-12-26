@@ -12,7 +12,7 @@ root="$PWD"
 
 out="${1:?usage: Scripts/build-release.sh OUTPUT-DIRECTORY [--version X.Y.Z] [--dev] [--skip-notarize] [--ad-hoc]}"
 shift
-version="1.3.0"
+version="1.4.0"
 is_dev=0
 skip_notarize=0
 ad_hoc=0
@@ -117,6 +117,11 @@ cp "$bin_dir/VoxCore" "$app/Contents/MacOS/VoxCore"
 cp "$bin_dir/voxcore-mcp" "$app/Contents/MacOS/voxcore-mcp"
 ditto "$sparkle_fw" "$app/Contents/Frameworks/Sparkle.framework"
 ditto "$drv_dir" "$app/Contents/Resources/VoxCoreAudio.driver"
+
+# Bundle SwiftPM resources (20-mic studio gallery images)
+resource_bundle="$bin_dir/VoxCore_VoxCoreCore.bundle"
+[ -d "$resource_bundle" ] || die "missing SwiftPM resource bundle at $resource_bundle"
+ditto "$resource_bundle" "$app/Contents/Resources/VoxCore_VoxCoreCore.bundle"
 
 # Bundle Freedeck .sdPlugin copy inside app resources
 if [ -d "$root/freedeck-plugin/com.kitze.voxcore.sdPlugin" ]; then

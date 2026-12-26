@@ -54,6 +54,32 @@ private enum ChainStage: String, CaseIterable, Identifiable {
     case plugins = "AU / VST3 Plugins"
 
     var id: String { rawValue }
+
+    var glyphKind: DSPGlyphKind {
+        switch self {
+        case .isolation: return .isolation
+        case .inputHPF: return .inputHPF
+        case .gate: return .gate
+        case .eq: return .eq
+        case .deEsser: return .deEsser
+        case .compressor: return .compressor
+        case .limiter: return .limiter
+        case .plugins: return .plugins
+        }
+    }
+
+    var helperTooltip: String {
+        switch self {
+        case .isolation: return "Apple Neural Engine strips room reverb, fans, and keyboard noise (76 ms latency)"
+        case .inputHPF: return "Sets preamp trim and removes sub-bass boom/desk rumble below the cutoff"
+        case .gate: return "Smoothly attenuates background room noise when you stop speaking"
+        case .eq: return "4-band parametric equalizer for chest warmth, mud cut, clarity, and air"
+        case .deEsser: return "Dynamically softens harsh 'S' and 'SH' sibilance without dulling your voice"
+        case .compressor: return "Evens out quiet and loud syllables for a consistent broadcast voice"
+        case .limiter: return "Lookahead brickwall ceiling prevents digital clipping on sudden peaks"
+        case .plugins: return "Third-party Audio Unit (.component) and VST3 (.vst3) insert slots"
+        }
+    }
 }
 
 /// GarageBand-inspired Tone (Smart Controls + EQ) & Chain (Ordered Signal Path) Workspace
@@ -94,18 +120,25 @@ public struct VoiceStudioView: View {
     // MARK: - Tone Workspace (Fits cleanly without scrolling at 1080 x 700)
 
     private var toneWorkspace: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 12) {
             channelHeaderBar
 
             if let err = state.channelErrors[channel.id] {
                 errorBanner(err)
             }
 
+            if channel.kind.isHardware {
+                micHardwareCard
+            }
+
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Text("Spectrum & EQ")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(Theme.text1)
+                    HStack(spacing: 6) {
+                        ProAudioGlyph(kind: .eq, color: Theme.cyan, size: 13)
+                        Text("Spectrum & EQ")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(Theme.text1)
+                    }
                     Spacer()
                     LiveLevelHeader(meters: state.meters, channelID: channel.id)
                 }
@@ -114,7 +147,7 @@ public struct VoiceStudioView: View {
                     meters: state.meters,
                     channelID: channel.id,
                     sampleRate: state.sampleRate,
-                    height: 224,
+                    height: channel.kind.isHardware ? 196 : 224,
                     onCommit: { state.channelDidMutate(channel) }
                 )
             }
@@ -127,14 +160,84 @@ public struct VoiceStudioView: View {
 
             Spacer(minLength: 0)
         }
-        .padding(20)
+        .padding(18)
+    }
+
+    private var micHardwareCard: some View {
+        let activeProfile = MicrophoneLibrary.profile(id: channel.micProfileID)
+        let detection = state.detectedHardware(for: channel)
+        let autoMatchProfile: MicrophoneProfile? = {
+            if case .exactMic(let p, _) = detection, p.id != channel.micProfileID {
+                return p
+            }
+            return nil
+        }()
+
+        return HStack(spacing: 10) {
+            Button {
+                state.showMicPicker = true
+            } label: {
+                HStack(spacing: 10) {
+                    MicThumbnailView(profile: activeProfile, size: 38, cornerRadius: 9)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(activeProfile?.displayName ?? "Select Microphone")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(Theme.text0)
+                            if let cat = activeProfile?.category {
+                                Text(cat.rawValue)
+                                    .font(.system(size: 9, weight: .medium, design: .monospaced))
+                                    .foregroundColor(Theme.text2)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(Theme.controlSurface, in: Capsule())
+                            }
+                        }
+                        if let det = detection {
+                            Text(det.summaryLabel)
+                                .font(Theme.mono10)
+                                .foregroundColor(Theme.text2)
+                                .lineLimit(1)
+                        }
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundColor(Theme.text2)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Choose from 20 tuned studio microphone profiles")
+
+            if let match = autoMatchProfile {
+                Button("Apply \(match.model)") {
+                    state.selectMicrophoneProfile(match, forChannelID: channel.id, applyPreset: true)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(Theme.emerald)
+                .controlSize(.small)
+                .help("Auto-detected \(match.displayName) — click to load its matched studio EQ & dynamics")
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(Theme.raisedSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 0.75))
     }
 
     private var channelHeaderBar: some View {
         HStack(spacing: 10) {
-            Image(systemName: channel.sfSymbol)
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundColor(Color(hexString: channel.accentHex))
+            if channel.kind.isHardware {
+                MicThumbnailView(profile: MicrophoneLibrary.profile(id: channel.micProfileID), size: 24, cornerRadius: 6)
+            } else {
+                AppIconStackView(
+                    apps: channel.kind.tappedApps,
+                    size: 22,
+                    fallbackSymbol: channel.sfSymbol,
+                    accent: Color(hexString: channel.accentHex)
+                )
+            }
             Text(channel.name)
                 .font(.system(size: 18, weight: .semibold))
                 .foregroundColor(Theme.text0)
@@ -252,8 +355,9 @@ public struct VoiceStudioView: View {
                 )
             }
             .buttonStyle(.plain)
+            .help("Bypass or enable the entire DSP processing chain (HPF, Gate, EQ, De-Esser, Comp, Limiter)")
         }
-        .frame(height: 44)
+        .frame(height: 40)
     }
 
     private var smartControlsPanel: some View {
@@ -262,122 +366,142 @@ public struct VoiceStudioView: View {
         let eq3 = channel.dsp.eqBands.indices.contains(3)
 
         return HStack(spacing: 0) {
-            StudioKnob(
-                label: "Gain",
-                value: Binding(
-                    get: { channel.dsp.inputGainDb },
-                    set: { channel.dsp.inputGainDb = $0; state.channelDidMutate(channel) }
-                ),
-                range: -12...24,
-                defaultValue: 0,
-                unit: " dB",
-                decimals: 1,
-                accent: Theme.cyan,
-                size: 56,
-                bipolar: true,
-                bypassed: channel.dsp.bypassAll,
-                onCommit: { state.channelDidMutate(channel) }
-            )
+            VStack(spacing: 2) {
+                ProAudioGlyph(kind: .inputHPF, color: Theme.cyan.opacity(0.75), size: 11)
+                StudioKnob(
+                    label: "Gain",
+                    value: Binding(
+                        get: { channel.dsp.inputGainDb },
+                        set: { channel.dsp.inputGainDb = $0; state.channelDidMutate(channel) }
+                    ),
+                    range: -12...24,
+                    defaultValue: 0,
+                    unit: " dB",
+                    decimals: 1,
+                    accent: Theme.cyan,
+                    size: 54,
+                    bipolar: true,
+                    bypassed: channel.dsp.bypassAll,
+                    onCommit: { state.channelDidMutate(channel) }
+                )
+            }
             .frame(maxWidth: .infinity)
+            .help("Input preamp trim before EQ and compression (double-click to reset to 0 dB)")
 
-            StudioKnob(
-                label: "Warmth",
-                value: Binding(
-                    get: { eq0 ? channel.dsp.eqBands[0].gainDb : 0 },
-                    set: {
-                        guard channel.dsp.eqBands.indices.contains(0) else { return }
-                        channel.dsp.eqEnabled = true
-                        channel.dsp.eqBands[0].enabled = true
-                        channel.dsp.eqBands[0].gainDb = $0
-                        state.channelDidMutate(channel)
-                    }
-                ),
-                range: -12...12,
-                defaultValue: 0,
-                unit: " dB",
-                decimals: 1,
-                accent: Theme.cyan,
-                size: 56,
-                bipolar: true,
-                bypassed: channel.dsp.bypassAll || !channel.dsp.eqEnabled,
-                onCommit: { state.channelDidMutate(channel) }
-            )
+            VStack(spacing: 2) {
+                ProAudioGlyph(kind: .eq, color: Theme.cyan.opacity(0.75), size: 11)
+                StudioKnob(
+                    label: "Warmth",
+                    value: Binding(
+                        get: { eq0 ? channel.dsp.eqBands[0].gainDb : 0 },
+                        set: {
+                            guard channel.dsp.eqBands.indices.contains(0) else { return }
+                            channel.dsp.eqEnabled = true
+                            channel.dsp.eqBands[0].enabled = true
+                            channel.dsp.eqBands[0].gainDb = $0
+                            state.channelDidMutate(channel)
+                        }
+                    ),
+                    range: -12...12,
+                    defaultValue: 0,
+                    unit: " dB",
+                    decimals: 1,
+                    accent: Theme.cyan,
+                    size: 54,
+                    bipolar: true,
+                    bypassed: channel.dsp.bypassAll || !channel.dsp.eqEnabled,
+                    onCommit: { state.channelDidMutate(channel) }
+                )
+            }
             .frame(maxWidth: .infinity)
+            .help("Low-shelf body around 110 Hz — add chest warmth or reduce boominess")
 
-            StudioKnob(
-                label: "Presence",
-                value: Binding(
-                    get: { eq2 ? channel.dsp.eqBands[2].gainDb : 0 },
-                    set: {
-                        guard channel.dsp.eqBands.indices.contains(2) else { return }
-                        channel.dsp.eqEnabled = true
-                        channel.dsp.eqBands[2].enabled = true
-                        channel.dsp.eqBands[2].gainDb = $0
-                        state.channelDidMutate(channel)
-                    }
-                ),
-                range: -12...12,
-                defaultValue: 0,
-                unit: " dB",
-                decimals: 1,
-                accent: Theme.emerald,
-                size: 56,
-                bipolar: true,
-                bypassed: channel.dsp.bypassAll || !channel.dsp.eqEnabled,
-                onCommit: { state.channelDidMutate(channel) }
-            )
+            VStack(spacing: 2) {
+                ProAudioGlyph(kind: .eq, color: Theme.emerald.opacity(0.8), size: 11)
+                StudioKnob(
+                    label: "Presence",
+                    value: Binding(
+                        get: { eq2 ? channel.dsp.eqBands[2].gainDb : 0 },
+                        set: {
+                            guard channel.dsp.eqBands.indices.contains(2) else { return }
+                            channel.dsp.eqEnabled = true
+                            channel.dsp.eqBands[2].enabled = true
+                            channel.dsp.eqBands[2].gainDb = $0
+                            state.channelDidMutate(channel)
+                        }
+                    ),
+                    range: -12...12,
+                    defaultValue: 0,
+                    unit: " dB",
+                    decimals: 1,
+                    accent: Theme.emerald,
+                    size: 54,
+                    bipolar: true,
+                    bypassed: channel.dsp.bypassAll || !channel.dsp.eqEnabled,
+                    onCommit: { state.channelDidMutate(channel) }
+                )
+            }
             .frame(maxWidth: .infinity)
+            .help("Mid-high clarity around 3.6 kHz — helps speech cut cleanly through a mix")
 
-            StudioKnob(
-                label: "Air",
-                value: Binding(
-                    get: { eq3 ? channel.dsp.eqBands[3].gainDb : 0 },
-                    set: {
-                        guard channel.dsp.eqBands.indices.contains(3) else { return }
-                        channel.dsp.eqEnabled = true
-                        channel.dsp.eqBands[3].enabled = true
-                        channel.dsp.eqBands[3].gainDb = $0
-                        state.channelDidMutate(channel)
-                    }
-                ),
-                range: -12...12,
-                defaultValue: 0,
-                unit: " dB",
-                decimals: 1,
-                accent: Theme.violet,
-                size: 56,
-                bipolar: true,
-                bypassed: channel.dsp.bypassAll || !channel.dsp.eqEnabled,
-                onCommit: { state.channelDidMutate(channel) }
-            )
+            VStack(spacing: 2) {
+                ProAudioGlyph(kind: .deEsser, color: Theme.violet.opacity(0.8), size: 11)
+                StudioKnob(
+                    label: "Air",
+                    value: Binding(
+                        get: { eq3 ? channel.dsp.eqBands[3].gainDb : 0 },
+                        set: {
+                            guard channel.dsp.eqBands.indices.contains(3) else { return }
+                            channel.dsp.eqEnabled = true
+                            channel.dsp.eqBands[3].enabled = true
+                            channel.dsp.eqBands[3].gainDb = $0
+                            state.channelDidMutate(channel)
+                        }
+                    ),
+                    range: -12...12,
+                    defaultValue: 0,
+                    unit: " dB",
+                    decimals: 1,
+                    accent: Theme.violet,
+                    size: 54,
+                    bipolar: true,
+                    bypassed: channel.dsp.bypassAll || !channel.dsp.eqEnabled,
+                    onCommit: { state.channelDidMutate(channel) }
+                )
+            }
             .frame(maxWidth: .infinity)
+            .help("High-shelf sparkle above 9.5 kHz for crisp broadcast sheen")
 
-            StudioKnob(
-                label: "Comp",
-                value: Binding(
-                    get: { channel.dsp.compThresholdDb },
-                    set: {
-                        channel.dsp.compEnabled = true
-                        channel.dsp.compThresholdDb = $0
-                        state.channelDidMutate(channel)
-                    }
-                ),
-                range: -36...(-4),
-                defaultValue: -18,
-                unit: " dB",
-                decimals: 0,
-                accent: Theme.amber,
-                size: 56,
-                bipolar: false,
-                invertedDisplay: true,
-                bypassed: channel.dsp.bypassAll || !channel.dsp.compEnabled,
-                onCommit: { state.channelDidMutate(channel) }
-            )
+            VStack(spacing: 2) {
+                ProAudioGlyph(kind: .compressor, color: Theme.amber.opacity(0.85), size: 11)
+                StudioKnob(
+                    label: "Comp",
+                    value: Binding(
+                        get: { channel.dsp.compThresholdDb },
+                        set: {
+                            channel.dsp.compEnabled = true
+                            channel.dsp.compThresholdDb = $0
+                            state.channelDidMutate(channel)
+                        }
+                    ),
+                    range: -36...(-4),
+                    defaultValue: -18,
+                    unit: " dB",
+                    decimals: 0,
+                    accent: Theme.amber,
+                    size: 54,
+                    bipolar: false,
+                    invertedDisplay: true,
+                    bypassed: channel.dsp.bypassAll || !channel.dsp.compEnabled,
+                    onCommit: { state.channelDidMutate(channel) }
+                )
+            }
             .frame(maxWidth: .infinity)
+            .help("Compressor threshold — turn clockwise to level out loud & quiet speech more tightly")
         }
-        .padding(.vertical, 14)
+        .padding(.vertical, 12)
         .padding(.horizontal, 12)
-        .frame(height: 122)
+        .frame(height: 126)
         .background(Theme.raisedSurface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 0.75))
     }
@@ -387,9 +511,11 @@ public struct VoiceStudioView: View {
         let skippedANE = breakdown.monitorSkippedPlugins.contains { $0.localizedCaseInsensitiveContains("Isolation") }
 
         return HStack(spacing: 12) {
-            Image(systemName: "waveform.and.magnifyingglass")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundColor(channel.voiceIsolationEnabled ? Theme.violet : Theme.text2)
+            ProAudioGlyph(
+                kind: .isolation,
+                color: channel.voiceIsolationEnabled ? Theme.violet : Theme.text2,
+                size: 16
+            )
             Text("Voice Isolation")
                 .font(.system(size: 13, weight: .medium))
                 .foregroundColor(Theme.text0)
@@ -475,13 +601,12 @@ public struct VoiceStudioView: View {
                         toggleBinding.wrappedValue.toggle()
                         state.channelDidMutate(channel)
                     } label: {
-                        Circle()
-                            .fill(enabled ? accent : Theme.text2.opacity(0.35))
-                            .frame(width: 9, height: 9)
+                        StageGlyphBadge(kind: stage.glyphKind, accent: accent, enabled: enabled, size: 26)
                     }
                     .buttonStyle(.plain)
+                    .help(enabled ? "Click to bypass \(stage.rawValue)" : "Click to enable \(stage.rawValue)")
                 } else {
-                    Circle().fill(accent).frame(width: 9, height: 9)
+                    StageGlyphBadge(kind: stage.glyphKind, accent: accent, enabled: enabled, size: 26)
                 }
 
                 Text(stage.rawValue)
@@ -504,9 +629,10 @@ public struct VoiceStudioView: View {
                     .foregroundColor(Theme.text2)
                     .frame(width: 16)
             }
-            .padding(.horizontal, 14)
-            .frame(height: 44)
+            .padding(.horizontal, 12)
+            .frame(height: 46)
             .contentShape(Rectangle())
+            .help(stage.helperTooltip)
             .onTapGesture {
                 withAnimation(.easeInOut(duration: 0.16)) {
                     expandedStage = isExpanded ? nil : stage

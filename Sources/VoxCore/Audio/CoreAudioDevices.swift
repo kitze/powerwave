@@ -263,6 +263,12 @@ public enum CoreAudioDevices {
 
     // CoreAudio Process Object enumeration for native Process Taps
     public static func audioProcessObjectIDs(forBundleID targetBundleID: String) -> [AudioObjectID] {
+        audioProcessObjectIDs(forBundleIDs: [targetBundleID])
+    }
+
+    public static func audioProcessObjectIDs(forBundleIDs targetBundleIDs: [String]) -> [AudioObjectID] {
+        let targets = Set(targetBundleIDs.filter { !$0.isEmpty })
+        guard !targets.isEmpty else { return [] }
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyProcessObjectList,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -280,7 +286,7 @@ public enum CoreAudioDevices {
         var matched: [AudioObjectID] = []
         for obj in objs {
             if let bid = stringProperty(obj, selector: kAudioProcessPropertyBundleID),
-               bid == targetBundleID {
+               targets.contains(bid) {
                 matched.append(obj)
             }
         }

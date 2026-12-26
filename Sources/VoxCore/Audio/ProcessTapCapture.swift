@@ -6,7 +6,8 @@ import CVoxDSP
 /// (AudioHardwareCreateProcessTap + CATapDescription + Private Aggregate Device).
 /// Zero Rogue Amoeba / ACE / ARK dependencies!
 public final class ProcessTapCapture {
-    public let bundleID: String
+    public let bundleIDs: [String]
+    public var bundleID: String { bundleIDs.first ?? "" }
     public let appName: String
     public private(set) var isRunning: Bool = false
     public private(set) var lastError: String?
@@ -21,13 +22,23 @@ public final class ProcessTapCapture {
     private var scratchL = [Float](repeating: 0, count: 4096)
     private var scratchR = [Float](repeating: 0, count: 4096)
 
-    public init(
+    public convenience init(
         bundleID: String,
         appName: String,
         ringCapacity: UInt32 = 8192,
         onFrames: ((UnsafeMutablePointer<Float>, UnsafeMutablePointer<Float>, UInt32) -> Void)? = nil
     ) {
-        self.bundleID = bundleID
+        self.init(bundleIDs: [bundleID], appName: appName, ringCapacity: ringCapacity, onFrames: onFrames)
+    }
+
+    public init(
+        bundleIDs: [String],
+        appName: String,
+        ringCapacity: UInt32 = 8192,
+        onFrames: ((UnsafeMutablePointer<Float>, UnsafeMutablePointer<Float>, UInt32) -> Void)? = nil
+    ) {
+        var seen = Set<String>()
+        self.bundleIDs = bundleIDs.filter { !$0.isEmpty && seen.insert($0).inserted }
         self.appName = appName
         self.ringBuffer = vox_ring_create(ringCapacity)!
         self.onFrames = onFrames
@@ -51,12 +62,17 @@ public final class ProcessTapCapture {
         stop()
         lastError = nil
 
+        guard !bundleIDs.isEmpty else {
+            lastError = "No apps configured for \(appName)"
+            return false
+        }
+
         let tapDesc: CATapDescription
         if #available(macOS 26.0, *) {
-            // macOS 26+/27+ native bundleID tapping with automatic process restore!
+            // macOS 26+/27+ native bundleIDs tapping with automatic process restore!
             tapDesc = CATapDescription()
             tapDesc.name = "VoxCore Tap (\(appName))"
-            tapDesc.bundleIDs = [bundleID]
+            tapDesc.bundleIDs = bundleIDs
             tapDesc.isMono = false
             tapDesc.isMixdown = true
             tapDesc.isExclusive = false
@@ -64,7 +80,7 @@ public final class ProcessTapCapture {
             tapDesc.isProcessRestoreEnabled = true
             tapDesc.muteBehavior = .mutedWhenTapped
         } else {
-            let procs = CoreAudioDevices.audioProcessObjectIDs(forBundleID: bundleID)
+            let procs = CoreAudioDevices.audioProcessObjectIDs(forBundleIDs: bundleIDs)
             guard !procs.isEmpty else {
                 lastError = "\(appName) has no active audio process yet"
                 return false

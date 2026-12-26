@@ -229,8 +229,9 @@ final class ChannelRuntime {
             NSLog("[VoxCore] Started hardware input %@ (id=%u, reqBuf=%u, actualBuf=%u, sr=%.0f)", dev.name, dev.objectID, bufferFrames, appliedFrames, effectiveSR)
             return nil
 
-        case .appTap(let bundleID, let appName):
-            let tap = ProcessTapCapture(bundleID: bundleID, appName: appName) { [weak self] left, right, frames in
+        case .appTap(let apps):
+            let appName = model.name.isEmpty ? (apps.first?.appName ?? "Apps") : model.name
+            let tap = ProcessTapCapture(bundleIDs: apps.map(\.bundleID), appName: appName) { [weak self] left, right, frames in
                 self?.processAndDistribute(left: left, right: right, frames: frames)
             }
             if tap.start(bufferFrames: bufferFrames) {

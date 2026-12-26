@@ -25,6 +25,15 @@ public struct SettingsSheet: View {
         }
     }
 
+    private var driverBadgeText: String {
+        switch state.driverStatus {
+        case .updateAvailable: return "UPDATE"
+        case .notInstalled: return "INSTALL"
+        case .installedNotLoaded: return "RELOAD"
+        case .upToDate: return "LIVE"
+        }
+    }
+
     private var driverVersionLine: String {
         switch state.driverStatus {
         case .upToDate(let v):
@@ -95,12 +104,17 @@ public struct SettingsSheet: View {
                     }
                 }
 
-                Section("Driver") {
+                Section {
                     LabeledContent("VoxCoreAudio.driver") {
                         HStack(spacing: 8) {
+                            if state.driverStatus.needsAttention {
+                                Circle()
+                                    .fill(Color(hex: 0xFF453A))
+                                    .frame(width: 7, height: 7)
+                            }
                             Text(driverVersionLine)
                                 .font(Theme.mono11)
-                                .foregroundColor(driverIsUpToDate ? Theme.emerald : Theme.amber)
+                                .foregroundColor(driverIsUpToDate ? Theme.emerald : Color(hex: 0xFF453A))
                             Button(driverActionTitle) {
                                 let res = DriverInstaller.installDriverPrivileged()
                                 ui.driverStatusMessage = res.message
@@ -115,7 +129,7 @@ public struct SettingsSheet: View {
                                 }
                             }
                             .buttonStyle(.borderedProminent)
-                            .tint(driverIsUpToDate ? Theme.controlSurface : Theme.amber)
+                            .tint(driverIsUpToDate ? Theme.controlSurface : Color(hex: 0xFF453A))
                             .controlSize(.small)
 
                             if DriverInstaller.isDriverInstalledOnDisk {
@@ -131,11 +145,28 @@ public struct SettingsSheet: View {
                             .font(Theme.mono10)
                             .foregroundColor(Theme.cyan)
                     }
+                } header: {
+                    HStack(spacing: 6) {
+                        Text("Driver")
+                        if state.driverStatus.needsAttention {
+                            HStack(spacing: 4) {
+                                Circle()
+                                    .fill(Color(hex: 0xFF453A))
+                                    .frame(width: 6, height: 6)
+                                Text(driverBadgeText)
+                                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                    .foregroundColor(Color(hex: 0xFF453A))
+                            }
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color(hex: 0xFF453A).opacity(0.14), in: Capsule())
+                        }
+                    }
                 }
 
                 Section("Integrations") {
                     LabeledContent("MCP Endpoint") {
-                        Text("127.0.0.1:\(state.apiPort)/mcp · Bearer · \(VoxCoreMCPServer.toolCount) tools")
+                        Text("127.0.0.1:\(String(state.apiPort))/mcp · Bearer · \(VoxCoreMCPServer.toolCount) tools")
                             .font(Theme.mono10)
                             .foregroundColor(Theme.cyan)
                     }

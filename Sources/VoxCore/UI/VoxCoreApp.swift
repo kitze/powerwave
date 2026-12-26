@@ -83,6 +83,7 @@ public final class AppState: ObservableObject {
     @Published public var showPluginBrowser: Bool = false
     @Published public var showAddApp: Bool = false
     @Published public var showSettings: Bool = false
+    @Published public var showMicPicker: Bool = false
 
     // Voice Lab state & persistent history
     @Published public var isVoiceLabRecording: Bool = false
@@ -115,6 +116,7 @@ public final class AppState: ObservableObject {
     public let mcpTokenURL: URL
     public let mcpToken: String
     private let engineQueue = DispatchQueue(label: "com.kitze.voxcore.engine.control", qos: .userInitiated)
+    private let engineEnabled: Bool
     private var server: ControlServer
     private var meterTimer: Timer?
     private var topologyDebounceWork: DispatchWorkItem?
@@ -130,6 +132,7 @@ public final class AppState: ObservableObject {
     private let configURL: URL
 
     public init(dataDirectoryOverride: URL? = nil, startEngineAndServer: Bool = true) {
+        self.engineEnabled = startEngineAndServer
         let appSup = dataDirectoryOverride ?? VoxCoreStorage.appSupportDirectory()
         try? FileManager.default.createDirectory(at: appSup, withIntermediateDirectories: true)
         self.dataDirectory = appSup
@@ -315,6 +318,7 @@ public final class AppState: ObservableObject {
         selectedChannelID = ch.id
         saveConfiguration()
         server.broadcastState()
+        guard engineEnabled else { return ch }
         let chs = channels, bf = bufferFrames, eng = engine
         engineQueue.async { [weak self] in
             eng.syncChannels(chs, bufferFrames: bf)
@@ -478,20 +482,31 @@ public final class AppState: ObservableObject {
             name: "SM7B Mic",
             kind: .hardwareInput(deviceUID: micUID, inputMode: .monoCh1),
             sfSymbol: "mic.fill",
-            accentHex: "#38BDF8"
+            accentHex: "#38BDF8",
+            micProfileID: "shure-sm7b"
         )
+        if let devName = scarlett?.name,
+           case .exactMic(let detectedMic, _) = MicrophoneLibrary.detect(deviceName: devName, manufacturer: scarlett?.manufacturer ?? "", uid: micUID) {
+            mic.name = detectedMic.model
+            mic.micProfileID = detectedMic.id
+            mic.dsp = detectedMic.recommendedDSP
+            mic.voiceIsolationEnabled = detectedMic.recommendedVoiceIsolation
+            mic.voiceIsolationStrength = detectedMic.recommendedVoiceIsolationStrength
+            activePresetName = detectedMic.displayName
+        } else {
+            mic.dsp = broadcast.dsp
+        }
         mic.monitorVolume = 0.0 // Don't echo self in headphones by default (unmute/raise to self-monitor!)
         mic.mutedMonitor = true
         mic.streamVolume = 1.0
         mic.micFXVolume = 1.0
         mic.linkMonitorStream = false
-        mic.dsp = broadcast.dsp
 
         // Pre-configure Kitze's Freedeck & Spotify channels (native macOS Process Taps!)
         var freedeck = ChannelModel(
             id: "app-freedeck",
             name: "Freedeck",
-            kind: .appTap(bundleID: "com.kitze.freedeck", appName: "Freedeck"),
+            kind: .singleAppTap(bundleID: "com.kitze.freedeck", appName: "Freedeck"),
             sfSymbol: "square.grid.2x2.fill",
             accentHex: "#A78BFA"
         )
@@ -505,7 +520,7 @@ public final class AppState: ObservableObject {
         var spotify = ChannelModel(
             id: "app-spotify",
             name: "Spotify",
-            kind: .appTap(bundleID: "com.spotify.client", appName: "Spotify"),
+            kind: .singleAppTap(bundleID: "com.spotify.client", appName: "Spotify"),
             sfSymbol: "music.note",
             accentHex: "#34D399"
         )
@@ -538,6 +553,7 @@ public final class AppState: ObservableObject {
     }
 
     public func startEngine(forceRestart: Bool = false) {
+        guard engineEnabled else { return }
         let chs = channels
         let bf = bufferFrames
         let monUID = monitorOutputUID
@@ -588,10 +604,12 @@ public final class AppState: ObservableObject {
 
     public func setMonitorOutput(_ uid: String) {
         monitorOutputUID = uid
-        let bf = bufferFrames
-        let eng = engine
-        engineQueue.async {
-            eng.startOutputs(monitorUID: uid, bufferFrames: bf, forceRestart: true)
+        if engineEnabled {
+            let bf = bufferFrames
+            let eng = engine
+            engineQueue.async {
+                eng.startOutputs(monitorUID: uid, bufferFrames: bf, forceRestart: true)
+            }
         }
         saveConfiguration()
         server.broadcastState()
@@ -616,21 +634,51 @@ public final class AppState: ObservableObject {
         channelDidMutate(channels[idx])
     }
 
-    public func addAppTapChannel(bundleID: String, appName: String) {
-        if let existing = channels.first(where: {
-            if case .appTap(let bid, _) = $0.kind { return bid == bundleID }
-            return false
-        }) {
-            selectedChannelID = existing.id
-            return
+    public func detectedHardware(for channel: ChannelModel) -> HardwareDetectionResult? {
+        guard case .hardwareInput(let uid, _) = channel.kind else { return nil }
+        let dev = inputDevices.first { $0.uid == uid }
+        let name = dev?.name ?? channel.name
+        let mfg = dev?.manufacturer ?? ""
+        return MicrophoneLibrary.detect(deviceName: name, manufacturer: mfg, uid: uid)
+    }
+
+    public func selectMicrophoneProfile(_ profile: MicrophoneProfile, forChannelID channelID: String, applyPreset: Bool = true) {
+        guard let idx = channels.firstIndex(where: { $0.id == channelID }) else { return }
+        channels[idx].micProfileID = profile.id
+        if applyPreset {
+            channels[idx].dsp = profile.recommendedDSP
+            channels[idx].voiceIsolationEnabled = profile.recommendedVoiceIsolation
+            channels[idx].voiceIsolationStrength = profile.recommendedVoiceIsolationStrength
+            activePresetName = profile.displayName
         }
+        channelDidMutate(channels[idx])
+    }
+
+    public func addAppTapChannel(bundleID: String, appName: String) {
+        addAppTapChannel(apps: [TappedApp(bundleID: bundleID, appName: appName)], name: appName)
+    }
+
+    @discardableResult
+    public func addAppTapChannel(apps: [TappedApp], name: String? = nil) -> ChannelModel? {
+        var seen = Set<String>()
+        let uniqueApps = apps.filter { !$0.bundleID.isEmpty && seen.insert($0.bundleID).inserted }
+        guard !uniqueApps.isEmpty else { return nil }
+
+        if uniqueApps.count == 1,
+           let existing = channels.first(where: { $0.kind.tappedBundleIDs == [uniqueApps[0].bundleID] }) {
+            selectedChannelID = existing.id
+            return existing
+        }
+
+        let resolvedName = (name?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            ?? (uniqueApps.count == 1 ? uniqueApps[0].appName : "App Group")
         let palette = ["#34D399", "#FBBF24", "#A78BFA", "#F87171", "#38BDF8"]
         let color = palette[channels.count % palette.count]
         var ch = ChannelModel(
             id: "app-\(UUID().uuidString.prefix(8))",
-            name: appName,
-            kind: .appTap(bundleID: bundleID, appName: appName),
-            sfSymbol: "app.badge.fill",
+            name: resolvedName,
+            kind: .appTap(apps: uniqueApps),
+            sfSymbol: uniqueApps.count == 1 ? "app.badge.fill" : "square.stack.3d.up.fill",
             accentHex: color
         )
         ch.monitorVolume = 0.8
@@ -643,6 +691,30 @@ public final class AppState: ObservableObject {
         selectedChannelID = ch.id
         saveConfiguration()
         server.broadcastState()
+        guard engineEnabled else { return ch }
+        let chs = channels, bf = bufferFrames, eng = engine
+        engineQueue.async { [weak self] in
+            eng.syncChannels(chs, bufferFrames: bf)
+            let errs = eng.channelErrors
+            Task { @MainActor [weak self] in
+                self?.channelErrors = errs
+                self?.server.broadcastState()
+            }
+        }
+        return ch
+    }
+
+    public func updateAppTapChannel(channelID: String, apps: [TappedApp], name: String? = nil) {
+        guard let idx = channels.firstIndex(where: { $0.id == channelID }) else { return }
+        var seen = Set<String>()
+        let uniqueApps = apps.filter { !$0.bundleID.isEmpty && seen.insert($0.bundleID).inserted }
+        guard !uniqueApps.isEmpty else { return }
+        channels[idx].kind = .appTap(apps: uniqueApps)
+        if let name = name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            channels[idx].name = name
+        }
+        channelDidMutate(channels[idx])
+        guard engineEnabled else { return }
         let chs = channels, bf = bufferFrames, eng = engine
         engineQueue.async { [weak self] in
             eng.syncChannels(chs, bufferFrames: bf)
@@ -662,6 +734,7 @@ public final class AppState: ObservableObject {
         }
         saveConfiguration()
         server.broadcastState()
+        guard engineEnabled else { return }
         let chs = channels, bf = bufferFrames, eng = engine
         engineQueue.async { [weak self] in
             eng.syncChannels(chs, bufferFrames: bf)
@@ -1104,16 +1177,19 @@ public final class AppState: ObservableObject {
         NSWorkspace.shared.open(voiceLabStore.directory)
     }
 
-    public func captureWindowSnapshot(name: String) -> URL? {
+    public func captureWindowSnapshot(name: String, captureSheet: Bool = false) -> URL? {
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
         let safeName = name.unicodeScalars.filter { allowed.contains($0) }.map(String.init).joined()
         guard !safeName.isEmpty else { return nil }
-        guard let win = NSApp.windows.first(where: { $0.frame.width > 500 && $0.frame.height > 400 }),
-              let targetView = win.contentView?.superview ?? win.contentView else {
+        guard let win = NSApp.windows.first(where: { $0.frame.width > 500 && $0.frame.height > 400 }) else {
             return nil
         }
-        win.orderFrontRegardless()
-        win.displayIfNeeded()
+        let hostWin: NSWindow = (captureSheet ? win.attachedSheet : nil) ?? win
+        guard let targetView = hostWin.contentView?.superview ?? hostWin.contentView else {
+            return nil
+        }
+        hostWin.orderFrontRegardless()
+        hostWin.displayIfNeeded()
         targetView.layoutSubtreeIfNeeded()
 
         let bounds = targetView.bounds
@@ -1411,7 +1487,10 @@ public final class AppState: ObservableObject {
                     "monitorVolume": ch.monitorVolume,
                     "monitorGainDb": ch.gainDb(for: .monitor),
                     "streamVolume": ch.streamVolume,
+                    "streamGainDb": ch.gainDb(for: .stream),
                     "micFXVolume": ch.micFXVolume,
+                    "linkMonitorStream": ch.linkMonitorStream,
+                    "linkOffsetDb": ch.linkOffsetDb,
                     "mutedMonitor": ch.mutedMonitor,
                     "mutedStream": ch.mutedStream,
                     "mutedMicFX": ch.mutedMicFX,
@@ -1436,6 +1515,17 @@ public final class AppState: ObservableObject {
                     "rmsDb": m.rmsL,
                     "lufs": m.lufs
                 ]
+                if ch.kind.isHardware {
+                    dict["micProfileId"] = ch.micProfileID as Any
+                    if let det = detectedHardware(for: ch) {
+                        dict["detectedHardware"] = det.toDictionary()
+                    }
+                } else {
+                    let apps = ch.kind.tappedApps
+                    dict["bundleIDs"] = apps.map(\.bundleID)
+                    dict["apps"] = apps.map { ["bundleID": $0.bundleID, "appName": $0.appName] }
+                    if let first = apps.first { dict["bundleID"] = first.bundleID }
+                }
                 if let err = channelErrors[ch.id] {
                     dict["error"] = err
                 }
@@ -1572,10 +1662,7 @@ public final class AppState: ObservableObject {
             guard let db = payload["gainDb"] as? Double else {
                 return ["ok": false, "error": "Missing gainDb"]
             }
-            let prevLink = channels[idx].linkMonitorStream
-            channels[idx].linkMonitorStream = false
-            channels[idx].setGainDb(Float(db), for: .monitor)
-            channels[idx].linkMonitorStream = prevLink
+            channels[idx].setVolumeIndependent(ChannelModel.dbToLinear(Float(db)), for: .monitor)
             channelDidMutate(channels[idx])
             return ["ok": true, "state": buildAPISnapshot()]
 
@@ -1592,9 +1679,27 @@ public final class AppState: ObservableObject {
             }
             return ["ok": true, "state": buildAPISnapshot()]
 
+        case "select_channel":
+            guard let idx = resolveChannelIndex() else { return ["ok": false, "error": "Channel not found"] }
+            selectedChannelID = channels[idx].id
+            return ["ok": true, "channelId": selectedChannelID]
+
+        case "set_sheet":
+            let sheet = ((payload["sheet"] as? String) ?? "none").lowercased()
+            showSettings = (sheet == "settings")
+            showMicPicker = (sheet == "micpicker" || sheet == "mics")
+            showAddApp = (sheet == "addapp" || sheet == "apps")
+            return ["ok": true, "sheet": sheet]
+
         case "capture_snapshot":
             let name = (payload["name"] as? String) ?? "snapshot"
-            guard let url = captureWindowSnapshot(name: name) else {
+            if let sheet = (payload["sheet"] as? String)?.lowercased() {
+                showSettings = (sheet == "settings")
+                showMicPicker = (sheet == "micpicker" || sheet == "mics")
+                showAddApp = (sheet == "addapp" || sheet == "apps")
+            }
+            let wantSheet = ((payload["target"] as? String)?.lowercased() == "sheet")
+            guard let url = captureWindowSnapshot(name: name, captureSheet: wantSheet) else {
                 return ["ok": false, "error": "Could not capture main window snapshot"]
             }
             return ["ok": true, "path": url.path]
@@ -1640,8 +1745,17 @@ public struct MainConsoleView: View {
         self.state = state
     }
 
-    private var hasEngineWarning: Bool {
-        !state.driverLoaded || state.driverStatus.needsUpdate || !state.channelErrors.isEmpty
+    private var driverAttentionTooltip: String {
+        switch state.driverStatus {
+        case .updateAvailable(let inst, let bundled):
+            return "Driver update available (v\(inst.display) → v\(bundled.display)) — open Settings"
+        case .notInstalled:
+            return "VoxCoreAudio driver not installed — open Settings"
+        case .installedNotLoaded:
+            return "VoxCoreAudio driver needs reload — open Settings"
+        case .upToDate:
+            return "Settings"
+        }
     }
 
     private var formattedSampleRate: String {
@@ -1679,6 +1793,7 @@ public struct MainConsoleView: View {
                 .background(Theme.deckBg)
         }
         .background(Theme.windowBg)
+        .background(WindowTrafficLightAligner(headerHeight: 52).frame(width: 0, height: 0))
         .ignoresSafeArea(.container, edges: .top)
         .preferredColorScheme(.dark)
         .frame(minWidth: 1080, minHeight: 700)
@@ -1690,6 +1805,9 @@ public struct MainConsoleView: View {
         }
         .sheet(isPresented: $state.showSettings) {
             SettingsSheet(state: state)
+        }
+        .sheet(isPresented: $state.showMicPicker) {
+            MicPickerSheet(state: state, channelID: state.selectedChannelID)
         }
     }
 
@@ -1734,6 +1852,7 @@ public struct MainConsoleView: View {
                 Spacer()
 
                 HStack(spacing: 8) {
+                    let hasEngineWarning = state.driverStatus.needsAttention || !state.channelErrors.isEmpty
                     Button {
                         showDiagnosticsPopover.toggle()
                     } label: {
@@ -1765,9 +1884,21 @@ public struct MainConsoleView: View {
                             .foregroundColor(Theme.text1)
                             .frame(width: 28, height: 26)
                             .background(Theme.controlSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            .overlay(alignment: .topTrailing) {
+                                if state.driverStatus.needsAttention {
+                                    Circle()
+                                        .fill(Color(hex: 0xFF453A))
+                                        .frame(width: 7, height: 7)
+                                        .overlay(
+                                            Circle()
+                                                .strokeBorder(Theme.deckBg, lineWidth: 1.5)
+                                        )
+                                        .offset(x: 2, y: -2)
+                                }
+                            }
                     }
                     .buttonStyle(.plain)
-                    .help("Settings")
+                    .help(driverAttentionTooltip)
                 }
                 .padding(.trailing, 14)
             }
@@ -1873,7 +2004,10 @@ public struct MainConsoleView: View {
                         skippedPlugins: breakdown.monitorSkippedPlugins,
                         onSelect: { state.selectedChannelID = ch.id },
                         onChange: { state.channelDidMutate(ch) },
-                        onDelete: ch.kind.isHardware ? nil : { state.removeChannel(ch.id) }
+                        onDelete: ch.kind.isHardware ? nil : { state.removeChannel(ch.id) },
+                        onUpdateAppGroup: ch.kind.isHardware ? nil : { apps, newName in
+                            state.updateAppTapChannel(channelID: ch.id, apps: apps, name: newName)
+                        }
                     )
                 }
             }

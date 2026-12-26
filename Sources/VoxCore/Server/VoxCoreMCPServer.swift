@@ -1,8 +1,8 @@
 import Foundation
 
-/// Full-coverage Streamable HTTP JSON-RPC 2.0 MCP server for VoxCore (42 tools).
+/// Full-coverage Streamable HTTP JSON-RPC 2.0 MCP server for VoxCore (47 tools).
 /// Exposes every device, routing, monitor tap mode, C11 DSP, AU/VST3 plugin parameter,
-/// preset CRUD, Voice Lab take history, preference, and HAL driver control live.
+/// preset CRUD, Voice Lab take history, microphone library, preference, and HAL driver control live.
 public enum VoxCoreMCPServer {
     public static var toolCount: Int { toolDefinitions().count }
 
@@ -317,16 +317,37 @@ public enum VoxCoreMCPServer {
                 let ch = state.addHardwareChannel(deviceUID: chosen.uid, inputMode: mode, name: strArg("name") ?? chosen.name)
                 return ok(["ok": true, "channelId": ch.id, "name": ch.name])
             } else if kindStr == "apptap" || kindStr == "app_tap" || kindStr == "app" {
-                guard let bundleID = strArg("bundleID"), !bundleID.isEmpty else {
-                    return fail("bundleID is required for appTap channel")
+                let runningByID = Dictionary(uniqueKeysWithValues: CoreAudioDevices.runningAppsForTapping().map { ($0.bundleID, $0.name) })
+                var apps: [TappedApp] = []
+                if let rawApps = args["apps"] as? [[String: Any]] {
+                    for item in rawApps {
+                        if let bid = item["bundleID"] as? String ?? item["bundleId"] as? String, !bid.isEmpty {
+                            let n = (item["appName"] as? String) ?? (item["name"] as? String) ?? runningByID[bid] ?? bid
+                            apps.append(TappedApp(bundleID: bid, appName: n))
+                        }
+                    }
+                } else if let bids = args["bundleIds"] as? [String] ?? args["bundleIDs"] as? [String] {
+                    for bid in bids where !bid.isEmpty {
+                        apps.append(TappedApp(bundleID: bid, appName: runningByID[bid] ?? bid))
+                    }
+                } else if let bundleID = strArg("bundleID") ?? strArg("bundleId"), !bundleID.isEmpty {
+                    let appName = strArg("appName") ?? strArg("name") ?? runningByID[bundleID] ?? bundleID
+                    apps.append(TappedApp(bundleID: bundleID, appName: appName))
                 }
-                let appName = strArg("appName") ?? strArg("name") ?? bundleID
-                state.addAppTapChannel(bundleID: bundleID, appName: appName)
-                let added = state.channels.first {
-                    if case .appTap(let b, _) = $0.kind { return b == bundleID }
-                    return false
+                guard !apps.isEmpty else {
+                    return fail("bundleID, bundleIds, or apps is required for appTap channel")
                 }
-                return ok(["ok": true, "channelId": added?.id ?? "", "name": added?.name ?? appName])
+                let channelName = strArg("name") ?? strArg("appName")
+                guard let added = state.addAppTapChannel(apps: apps, name: channelName) else {
+                    return fail("Could not create appTap channel")
+                }
+                return ok([
+                    "ok": true,
+                    "channelId": added.id,
+                    "name": added.name,
+                    "bundleIDs": added.kind.tappedBundleIDs,
+                    "apps": added.kind.tappedApps.map { ["bundleID": $0.bundleID, "appName": $0.appName] }
+                ])
             }
             return fail("kind must be 'hardware' or 'appTap'")
 
@@ -341,7 +362,7 @@ public enum VoxCoreMCPServer {
             guard let idx = resolveChannelIndex() else { return fail("Channel not found") }
             var ch = state.channels[idx]
             if let n = strArg("name"), !n.isEmpty { ch.name = n }
-            if let link = boolArg("linkMonitorStream") { ch.linkMonitorStream = link }
+            if let link = boolArg("linkMonitorStream") { ch.setLinkMonitorStream(link) }
             if let solo = boolArg("solo") { ch.solo = solo }
             if case .hardwareInput(let curUID, let curMode) = ch.kind {
                 var newUID = curUID
@@ -358,28 +379,62 @@ public enum VoxCoreMCPServer {
                     guard let parsed = resolveInputMode(ms) else { return fail("Invalid inputMode: \(ms)") }
                     newMode = parsed
                 }
+                if let micID = strArg("micProfileId") ?? strArg("micId") {
+                    if micID.isEmpty {
+                        ch.micProfileID = nil
+                    } else if let mic = MicrophoneLibrary.profile(id: micID) {
+                        ch.micProfileID = mic.id
+                    } else {
+                        return fail("Microphone profile not found: \(micID)")
+                    }
+                }
                 ch.kind = .hardwareInput(deviceUID: newUID, inputMode: newMode)
+                state.channelDidMutate(ch)
+            } else {
+                let runningByID = Dictionary(uniqueKeysWithValues: CoreAudioDevices.runningAppsForTapping().map { ($0.bundleID, $0.name) })
+                var updatedApps: [TappedApp]? = nil
+                if let rawApps = args["apps"] as? [[String: Any]] {
+                    updatedApps = rawApps.compactMap { item in
+                        guard let bid = item["bundleID"] as? String ?? item["bundleId"] as? String, !bid.isEmpty else { return nil }
+                        let n = (item["appName"] as? String) ?? (item["name"] as? String) ?? runningByID[bid] ?? bid
+                        return TappedApp(bundleID: bid, appName: n)
+                    }
+                } else if let bids = args["bundleIds"] as? [String] ?? args["bundleIDs"] as? [String] {
+                    updatedApps = bids.filter { !$0.isEmpty }.map { TappedApp(bundleID: $0, appName: runningByID[$0] ?? $0) }
+                }
+                state.channelDidMutate(ch)
+                if let apps = updatedApps, !apps.isEmpty {
+                    state.updateAppTapChannel(channelID: ch.id, apps: apps, name: strArg("name"))
+                }
             }
-            state.channelDidMutate(ch)
-            return ok(["ok": true, "channelId": ch.id, "name": ch.name])
+            let latest = state.channels.first { $0.id == ch.id } ?? ch
+            return ok([
+                "ok": true,
+                "channelId": latest.id,
+                "name": latest.name,
+                "linkMonitorStream": latest.linkMonitorStream,
+                "linkOffsetDb": latest.linkOffsetDb,
+                "bundleIDs": latest.kind.tappedBundleIDs,
+                "micProfileId": latest.micProfileID as Any
+            ])
 
         case "set_channel_mix":
             guard let idx = resolveChannelIndex() else { return fail("Channel not found") }
             var ch = state.channels[idx]
-            if let link = boolArg("linkMonitorStream") { ch.linkMonitorStream = link }
-            if let v = doubleArg("monitorVolume") { ch.setVolume(Float(v), for: .monitor) }
-            if let db = doubleArg("monitorGainDb") {
-                let prevLink = ch.linkMonitorStream
-                if prevLink && doubleArg("streamGainDb") == nil && doubleArg("streamVolume") == nil {
-                    ch.linkMonitorStream = false
-                    ch.setGainDb(Float(db), for: .monitor)
-                    ch.linkMonitorStream = prevLink
-                } else {
-                    ch.setGainDb(Float(db), for: .monitor)
-                }
+            if let link = boolArg("linkMonitorStream") { ch.setLinkMonitorStream(link) }
+            let hasMon = (doubleArg("monitorVolume") != nil || doubleArg("monitorGainDb") != nil)
+            let hasStr = (doubleArg("streamVolume") != nil || doubleArg("streamGainDb") != nil)
+            if hasMon && hasStr {
+                if let v = doubleArg("monitorVolume") { ch.setVolumeIndependent(Float(v), for: .monitor) }
+                if let db = doubleArg("monitorGainDb") { ch.setVolumeIndependent(ChannelModel.dbToLinear(Float(db)), for: .monitor) }
+                if let v = doubleArg("streamVolume") { ch.setVolumeIndependent(Float(v), for: .stream) }
+                if let db = doubleArg("streamGainDb") { ch.setVolumeIndependent(ChannelModel.dbToLinear(Float(db)), for: .stream) }
+            } else {
+                if let v = doubleArg("monitorVolume") { ch.setVolume(Float(v), for: .monitor) }
+                if let db = doubleArg("monitorGainDb") { ch.setGainDb(Float(db), for: .monitor) }
+                if let v = doubleArg("streamVolume") { ch.setVolume(Float(v), for: .stream) }
+                if let db = doubleArg("streamGainDb") { ch.setGainDb(Float(db), for: .stream) }
             }
-            if let v = doubleArg("streamVolume") { ch.setVolume(Float(v), for: .stream) }
-            if let db = doubleArg("streamGainDb") { ch.setGainDb(Float(db), for: .stream) }
             if let v = doubleArg("micFXVolume") { ch.setVolume(Float(v), for: .micFX) }
             if let db = doubleArg("micFXGainDb") { ch.setGainDb(Float(db), for: .micFX) }
             if let m = boolArg("mutedMonitor") { ch.mutedMonitor = m }
@@ -395,6 +450,8 @@ public enum VoxCoreMCPServer {
                 "ok": true,
                 "channelId": ch.id,
                 "monitorTapMode": ch.monitorTapMode.rawValue,
+                "linkMonitorStream": ch.linkMonitorStream,
+                "linkOffsetDb": ch.linkOffsetDb,
                 "monitorVolume": ch.monitorVolume,
                 "monitorGainDb": ch.gainDb(for: .monitor),
                 "mutedMonitor": ch.mutedMonitor,
@@ -415,16 +472,10 @@ public enum VoxCoreMCPServer {
             var ch = state.channels[idx]
             ch.monitorTapMode = mode
             if let v = doubleArg("monitorVolume") {
-                let prevLink = ch.linkMonitorStream
-                ch.linkMonitorStream = false
-                ch.setVolume(Float(v), for: .monitor)
-                ch.linkMonitorStream = prevLink
+                ch.setVolumeIndependent(Float(v), for: .monitor)
             }
             if let db = doubleArg("monitorGainDb") {
-                let prevLink = ch.linkMonitorStream
-                ch.linkMonitorStream = false
-                ch.setGainDb(Float(db), for: .monitor)
-                ch.linkMonitorStream = prevLink
+                ch.setVolumeIndependent(ChannelModel.dbToLinear(Float(db)), for: .monitor)
             }
             if let m = boolArg("mutedMonitor") { ch.mutedMonitor = m }
             state.channelDidMutate(ch)
@@ -943,7 +994,67 @@ public enum VoxCoreMCPServer {
                 "canUndo": state.canUndoLiveMicApply
             ])
 
-        // 8. App Preferences & Driver
+        // 8. Microphone Library & Auto-Detection
+        case "list_microphones":
+            let q = strArg("query") ?? ""
+            let cat = strArg("category").flatMap { raw in
+                MicCategory.allCases.first { $0.rawValue.caseInsensitiveCompare(raw) == .orderedSame }
+            }
+            let conn = strArg("connection").flatMap { raw -> MicConnection? in
+                switch raw.lowercased() {
+                case "usb": return .usb
+                case "xlr": return .xlr
+                case "usb / xlr", "usbandxlr", "both": return .usbAndXlr
+                default: return nil
+                }
+            }
+            let matches = MicrophoneLibrary.search(q, category: cat, connection: conn)
+            let ch = resolveChannelIndex().map { state.channels[$0] }
+            let detection = ch.flatMap { state.detectedHardware(for: $0)?.toDictionary() }
+            return ok([
+                "count": matches.count,
+                "activeMicProfileId": ch?.micProfileID as Any,
+                "detectedHardware": detection as Any,
+                "microphones": matches.map { m in
+                    [
+                        "id": m.id,
+                        "brand": m.brand,
+                        "model": m.model,
+                        "displayName": m.displayName,
+                        "category": m.category.rawValue,
+                        "connection": m.connection.rawValue,
+                        "imageName": m.imageName,
+                        "tagline": m.tagline,
+                        "recommendedVoiceIsolation": m.recommendedVoiceIsolation
+                    ] as [String: Any]
+                }
+            ])
+
+        case "select_microphone":
+            guard let idx = resolveChannelIndex() else { return fail("Channel not found") }
+            let ch = state.channels[idx]
+            guard ch.kind.isHardware else { return fail("select_microphone requires a hardware mic channel") }
+            let target: MicrophoneProfile?
+            if let micID = strArg("micId") ?? strArg("micProfileId"), !micID.isEmpty {
+                target = MicrophoneLibrary.profile(id: micID)
+            } else if let q = strArg("query"), !q.isEmpty {
+                target = MicrophoneLibrary.search(q).first
+            } else {
+                return fail("Provide micId or query")
+            }
+            guard let profile = target else { return fail("Microphone profile not found") }
+            let applyPreset = boolArg("applyPreset") ?? true
+            state.selectMicrophoneProfile(profile, forChannelID: ch.id, applyPreset: applyPreset)
+            return ok([
+                "ok": true,
+                "channelId": ch.id,
+                "micProfileId": profile.id,
+                "displayName": profile.displayName,
+                "appliedPreset": applyPreset,
+                "activePreset": state.activePresetName
+            ])
+
+        // 9. App Preferences & Driver
         case "get_preferences":
             return ok([
                 "launchAtLogin": state.preferences.launchAtLogin,
@@ -1005,7 +1116,7 @@ public enum VoxCoreMCPServer {
         try? JSONSerialization.data(withJSONObject: makeJSONRPCErrorObject(id: id, code: code, message: message))
     }
 
-    // MARK: - Tool Schema Definitions (42 Tools)
+    // MARK: - Tool Schema Definitions (47 Tools)
 
     private static func tool(_ name: String, _ desc: String, properties: [String: Any] = [:], required: [String] = []) -> [String: Any] {
         var schema: [String: Any] = ["type": "object", "properties": properties]
@@ -1049,23 +1160,28 @@ public enum VoxCoreMCPServer {
                 "muted": prop("boolean", "Mute state")
             ], required: ["bus"]),
 
-            tool("add_channel", "Add a hardware input channel or native CoreAudio Process Tap app channel.", properties: [
+            tool("add_channel", "Add a hardware input channel or single/multi-app native CoreAudio Process Tap channel.", properties: [
                 "kind": prop("string", "Channel kind", enumValues: ["hardware", "appTap"]),
                 "deviceUID": prop("string", "Input device UID (hardware)"),
                 "deviceName": prop("string", "Input device name match (hardware)"),
                 "inputMode": prop("string", "Ch1/Ch2/Ch3/Ch4/1-2/3-4"),
-                "bundleID": prop("string", "macOS bundle ID (appTap)"),
+                "bundleID": prop("string", "Single macOS bundle ID (legacy appTap)"),
+                "bundleIds": ["type": "array", "description": "Multiple macOS bundle IDs for a grouped appTap channel", "items": ["type": "string"]],
+                "apps": ["type": "array", "description": "Array of {bundleID, appName} objects for a grouped appTap channel", "items": ["type": "object"]],
                 "appName": prop("string", "Display app name (appTap)"),
                 "name": prop("string", "Optional strip label")
             ], required: ["kind"]),
             tool("remove_channel", "Remove a channel strip.", properties: ["channelId": prop("string", "Channel ID")], required: ["channelId"]),
-            tool("update_channel_routing", "Rename a channel, switch input device/channel mode (e.g. Ch1 vs Rear Line 3 dbx), link flag, or solo.", properties: [
+            tool("update_channel_routing", "Rename a channel, switch input device/channel mode, update multi-app bundleIds, assign micProfileId, toggle relative link, or solo.", properties: [
                 "channelId": chID,
                 "name": prop("string", "New display name"),
                 "deviceUID": prop("string", "Hardware input UID"),
                 "deviceName": prop("string", "Hardware input name match"),
                 "inputMode": prop("string", "monoCh1/monoCh2/monoCh3/monoCh4/stereo12/stereo34"),
-                "linkMonitorStream": prop("boolean", "Link Monitor and Stream faders"),
+                "micProfileId": prop("string", "Microphone library profile ID (hardware)"),
+                "bundleIds": ["type": "array", "description": "Replace tapped app bundle IDs (appTap)", "items": ["type": "string"]],
+                "apps": ["type": "array", "description": "Replace tapped apps [{bundleID, appName}] (appTap)", "items": ["type": "object"]],
+                "linkMonitorStream": prop("boolean", "Link Monitor and Stream faders with relative dB offset"),
                 "solo": prop("boolean", "Solo channel")
             ]),
             tool("set_channel_mix", "Adjust channel Monitor/Stream/MicFX volumes (linear or dB), mutes, solo, link, or monitor tap mode.", properties: [
@@ -1220,6 +1336,18 @@ public enum VoxCoreMCPServer {
                 "undo": prop("boolean", "Revert the last audition apply")
             ]),
 
+            tool("list_microphones", "List the 20 built-in studio microphone profiles and hardware auto-detection result for a channel.", properties: [
+                "channelId": chID,
+                "query": prop("string", "Optional search filter"),
+                "category": prop("string", "Optional filter", enumValues: ["Dynamic", "Condenser", "Shotgun"]),
+                "connection": prop("string", "Optional filter", enumValues: ["USB", "XLR"])
+            ]),
+            tool("select_microphone", "Assign a studio microphone profile to a hardware mic channel and optionally apply its tuned DSP preset.", properties: [
+                "channelId": chID,
+                "micId": prop("string", "Exact microphone profile ID from list_microphones"),
+                "query": prop("string", "Fallback name/model substring"),
+                "applyPreset": prop("boolean", "Apply the microphone's recommended DSP preset (default true)")
+            ]),
             tool("get_preferences", "Read app preferences (launchAtLogin, autoCheckUpdates, port, paths, driver status)."),
             tool("set_preferences", "Update app preferences.", properties: [
                 "launchAtLogin": prop("boolean", "Register/unregister login item"),

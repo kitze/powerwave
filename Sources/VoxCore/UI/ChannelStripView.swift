@@ -42,8 +42,10 @@ public struct ChannelStripView: View {
     let onSelect: () -> Void
     let onChange: () -> Void
     let onDelete: (() -> Void)?
+    let onUpdateAppGroup: (([TappedApp], String) -> Void)?
 
     @State private var showRoutingPopover: Bool = false
+    @State private var showAppGroupPopover: Bool = false
 
     public init(
         channel: Binding<ChannelModel>,
@@ -54,7 +56,8 @@ public struct ChannelStripView: View {
         skippedPlugins: [String] = [],
         onSelect: @escaping () -> Void,
         onChange: @escaping () -> Void,
-        onDelete: (() -> Void)?
+        onDelete: (() -> Void)?,
+        onUpdateAppGroup: (([TappedApp], String) -> Void)? = nil
     ) {
         self._channel = channel
         self.meters = meters
@@ -65,6 +68,7 @@ public struct ChannelStripView: View {
         self.onSelect = onSelect
         self.onChange = onChange
         self.onDelete = onDelete
+        self.onUpdateAppGroup = onUpdateAppGroup
     }
 
     public var body: some View {
@@ -75,9 +79,17 @@ public struct ChannelStripView: View {
             // 36pt Header
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Image(systemName: channel.sfSymbol)
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(accent)
+                    if channel.kind.isHardware {
+                        let micProfile = MicrophoneLibrary.profile(id: channel.micProfileID)
+                        MicThumbnailView(profile: micProfile, size: 22, cornerRadius: 6)
+                    } else {
+                        AppIconStackView(
+                            apps: channel.kind.tappedApps,
+                            size: 20,
+                            fallbackSymbol: channel.sfSymbol,
+                            accent: accent
+                        )
+                    }
                     Text(channel.name)
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundColor(Theme.text0)
@@ -118,7 +130,7 @@ public struct ChannelStripView: View {
                     .foregroundColor(channel.mutedMonitor ? Theme.coral : Theme.cyan)
                     .frame(width: 52)
                 Button(action: {
-                    channel.linkMonitorStream.toggle()
+                    channel.setLinkMonitorStream(!channel.linkMonitorStream)
                     onChange()
                 }) {
                     Image(systemName: channel.linkMonitorStream ? "link" : "link.badge.plus")
@@ -132,7 +144,7 @@ public struct ChannelStripView: View {
                 }
                 .buttonStyle(.plain)
                 .frame(width: 32)
-                .help(channel.linkMonitorStream ? "Unlink Monitor & Stream levels" : "Link Monitor & Stream levels")
+                .help(linkTooltip)
 
                 Image(systemName: "dot.radiowaves.left.and.right")
                     .font(.system(size: 11, weight: .semibold))
@@ -281,13 +293,34 @@ public struct ChannelStripView: View {
                     .menuIndicator(.hidden)
                     .fixedSize()
                 } else {
+                    let apps = channel.kind.tappedApps
                     let activeFX = channel.fxSlots.filter { !$0.bypassed }.count
-                    Text(activeFX > 0 ? "FX \(activeFX)" : "Tap")
-                        .font(.system(size: 10, weight: .medium, design: .monospaced))
-                        .foregroundColor(Theme.text2)
-                        .padding(.horizontal, 6)
+                    Button {
+                        showAppGroupPopover.toggle()
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text(apps.count > 1 ? "\(apps.count) Apps" : (activeFX > 0 ? "FX \(activeFX)" : "1 App"))
+                                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 7.5, weight: .semibold))
+                        }
+                        .foregroundColor(apps.count > 1 ? Theme.cyan : Theme.text2)
+                        .padding(.horizontal, 7)
                         .padding(.vertical, 3)
-                        .background(Theme.controlSurface.opacity(0.65), in: Capsule())
+                        .background(Theme.controlSurface.opacity(0.75), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Edit apps captured in this channel")
+                    .popover(isPresented: $showAppGroupPopover, arrowEdge: .bottom) {
+                        AppGroupEditorPopover(
+                            channelName: channel.name,
+                            initialApps: apps,
+                            onSave: { newApps, newName in
+                                onUpdateAppGroup?(newApps, newName)
+                                showAppGroupPopover = false
+                            }
+                        )
+                    }
                 }
 
                 Spacer()
@@ -378,10 +411,20 @@ public struct ChannelStripView: View {
         }
     }
 
+    private var linkTooltip: String {
+        if channel.linkMonitorStream {
+            return String(format: "Linked (Stream %+.1f dB vs Monitor) — click to unlink", channel.linkOffsetDb)
+        }
+        return "Link Monitor & Stream with relative dB offset"
+    }
+
     private var sourceTag: String {
         switch channel.kind {
         case .hardwareInput(_, let mode): return mode.shortName
-        case .appTap(_, _): return errorMessage == nil ? "App Tap" : "Idle"
+        case .appTap(let apps):
+            if errorMessage != nil { return "Idle" }
+            if apps.count > 1 { return "\(apps.count) apps" }
+            return "App Tap"
         }
     }
 
@@ -389,6 +432,108 @@ public struct ChannelStripView: View {
         if v <= 0.001 { return "-∞" }
         let db = 20.0 * log10f(v)
         return String(format: "%+.1f", db)
+    }
+}
+
+private struct AppGroupEditorPopover: View {
+    @State private var name: String
+    @State private var selectedIDs: Set<String>
+    @State private var allApps: [RunningAudioApp] = []
+    let initialApps: [TappedApp]
+    let onSave: ([TappedApp], String) -> Void
+
+    init(channelName: String, initialApps: [TappedApp], onSave: @escaping ([TappedApp], String) -> Void) {
+        self._name = State(initialValue: channelName)
+        self._selectedIDs = State(initialValue: Set(initialApps.map(\.bundleID)))
+        self.initialApps = initialApps
+        self.onSave = onSave
+    }
+
+    private var mergedApps: [RunningAudioApp] {
+        var byID = Dictionary(uniqueKeysWithValues: allApps.map { ($0.bundleID, $0) })
+        for app in initialApps where byID[app.bundleID] == nil {
+            byID[app.bundleID] = RunningAudioApp(bundleID: app.bundleID, name: app.appName, pid: 0, isActiveAudio: false)
+        }
+        return byID.values.sorted { a, b in
+            let sa = selectedIDs.contains(a.bundleID)
+            let sb = selectedIDs.contains(b.bundleID)
+            if sa != sb { return sa }
+            if a.isActiveAudio != b.isActiveAudio { return a.isActiveAudio }
+            return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Edit App Group")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundColor(Theme.text0)
+
+            TextField("Channel Name", text: $name)
+                .textFieldStyle(.roundedBorder)
+                .controlSize(.small)
+
+            ScrollView {
+                VStack(spacing: 4) {
+                    ForEach(mergedApps) { app in
+                        let checked = selectedIDs.contains(app.bundleID)
+                        Button {
+                            if checked && selectedIDs.count > 1 {
+                                selectedIDs.remove(app.bundleID)
+                            } else if !checked {
+                                selectedIDs.insert(app.bundleID)
+                            }
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: checked ? "checkmark.square.fill" : "square")
+                                    .font(.system(size: 13))
+                                    .foregroundColor(checked ? Theme.cyan : Theme.text2)
+                                AppIconStackView(
+                                    apps: [TappedApp(bundleID: app.bundleID, appName: app.name)],
+                                    size: 18
+                                )
+                                Text(app.name)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundColor(Theme.text0)
+                                    .lineLimit(1)
+                                Spacer()
+                                if app.isActiveAudio {
+                                    Circle().fill(Theme.emerald).frame(width: 6, height: 6)
+                                }
+                            }
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 4)
+                            .background(checked ? Theme.cyan.opacity(0.08) : Color.clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .frame(maxHeight: 200)
+
+            HStack {
+                Text("\(selectedIDs.count) selected")
+                    .font(Theme.mono10)
+                    .foregroundColor(Theme.text2)
+                Spacer()
+                Button("Apply") {
+                    let apps = mergedApps
+                        .filter { selectedIDs.contains($0.bundleID) }
+                        .map { TappedApp(bundleID: $0.bundleID, appName: $0.name) }
+                    onSave(apps, name.trimmingCharacters(in: .whitespacesAndNewlines))
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(Theme.cyan)
+                .controlSize(.small)
+                .disabled(selectedIDs.isEmpty)
+            }
+        }
+        .padding(12)
+        .frame(width: 264)
+        .background(Theme.raisedSurface)
+        .onAppear {
+            allApps = CoreAudioDevices.runningAppsForTapping()
+        }
     }
 }
 

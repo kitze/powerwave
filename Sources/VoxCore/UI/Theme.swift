@@ -128,6 +128,118 @@ public struct WindowDragArea: NSViewRepresentable {
     }
 }
 
+/// Vertically centers the red/yellow/green macOS traffic-light buttons inside a custom unified header
+/// and narrows the titlebar container width so it never blocks SwiftUI clicks on the header.
+public struct WindowTrafficLightAligner: NSViewRepresentable {
+    let headerHeight: CGFloat
+
+    public init(headerHeight: CGFloat = 52) {
+        self.headerHeight = headerHeight
+    }
+
+    public func makeNSView(context: Context) -> NSView {
+        let view = AlignerView()
+        view.headerHeight = headerHeight
+        return view
+    }
+
+    public func updateNSView(_ nsView: NSView, context: Context) {
+        if let v = nsView as? AlignerView {
+            v.headerHeight = headerHeight
+            v.scheduleAlign()
+        }
+    }
+
+    private final class AlignerView: NSView {
+        var headerHeight: CGFloat = 52
+        private var observers: [NSObjectProtocol] = []
+        private weak var observedWindow: NSWindow?
+
+        deinit {
+            removeObservers()
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            removeObservers()
+            guard let win = window else { return }
+            observedWindow = win
+            win.titlebarAppearsTransparent = true
+            win.titleVisibility = .hidden
+            win.styleMask.insert(.fullSizeContentView)
+
+            let nc = NotificationCenter.default
+            let names: [Notification.Name] = [
+                NSWindow.didResizeNotification,
+                NSWindow.didEndLiveResizeNotification,
+                NSWindow.didExitFullScreenNotification,
+                NSWindow.didBecomeKeyNotification,
+                NSWindow.didUpdateNotification
+            ]
+            for name in names {
+                let token = nc.addObserver(forName: name, object: win, queue: .main) { [weak self] _ in
+                    self?.alignTrafficLights()
+                }
+                observers.append(token)
+            }
+            scheduleAlign()
+        }
+
+        private func removeObservers() {
+            for token in observers {
+                NotificationCenter.default.removeObserver(token)
+            }
+            observers.removeAll()
+        }
+
+        func scheduleAlign() {
+            DispatchQueue.main.async { [weak self] in
+                self?.alignTrafficLights()
+            }
+        }
+
+        func alignTrafficLights() {
+            guard let win = observedWindow ?? window,
+                  !win.styleMask.contains(.fullScreen),
+                  let closeBtn = win.standardWindowButton(.closeButton),
+                  let miniBtn = win.standardWindowButton(.miniaturizeButton),
+                  let zoomBtn = win.standardWindowButton(.zoomButton),
+                  let titlebarView = closeBtn.superview,
+                  let titlebarContainer = titlebarView.superview,
+                  let themeFrame = titlebarContainer.superview else {
+                return
+            }
+
+            let targetContainerHeight = headerHeight
+            let targetContainerWidth: CGFloat = 82
+            let targetContainerY = themeFrame.bounds.height - targetContainerHeight
+            let targetContainerFrame = NSRect(x: 0, y: targetContainerY, width: targetContainerWidth, height: targetContainerHeight)
+            if abs(titlebarContainer.frame.origin.y - targetContainerFrame.origin.y) > 0.5 ||
+               abs(titlebarContainer.frame.size.height - targetContainerFrame.size.height) > 0.5 ||
+               abs(titlebarContainer.frame.size.width - targetContainerFrame.size.width) > 0.5 {
+                titlebarContainer.setFrameSize(targetContainerFrame.size)
+                titlebarContainer.setFrameOrigin(targetContainerFrame.origin)
+            }
+
+            if titlebarView.frame != titlebarContainer.bounds {
+                titlebarView.frame = titlebarContainer.bounds
+            }
+
+            let buttons: [(NSButton, CGFloat)] = [
+                (closeBtn, 18),
+                (miniBtn, 38),
+                (zoomBtn, 58)
+            ]
+            for (btn, x) in buttons {
+                let targetY = round((targetContainerHeight - btn.frame.height) * 0.5)
+                if abs(btn.frame.origin.x - x) > 0.5 || abs(btn.frame.origin.y - targetY) > 0.5 {
+                    btn.setFrameOrigin(NSPoint(x: x, y: targetY))
+                }
+            }
+        }
+    }
+}
+
 // MARK: - GarageBand-Inspired Precision Rotary Knob
 
 public struct StudioKnob: View {

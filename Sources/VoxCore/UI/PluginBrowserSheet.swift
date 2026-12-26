@@ -101,34 +101,73 @@ public struct PluginBrowserSheet: View {
 
 private final class TapPickerUIState: ObservableObject {
     @Published var apps: [RunningAudioApp] = []
+    @Published var selectedBundleIDs: Set<String> = []
+    @Published var groupName: String = ""
 }
 
-/// Native macOS CoreAudio Process Tap App Picker (Spotify, Freedeck, Chrome, Discord, etc.)
+/// Native macOS CoreAudio Process Tap Picker — single app OR multi-app group channel!
 public struct AddAppTapSheet: View {
     @ObservedObject var state: AppState
     @Environment(\.dismiss) private var dismiss
     @StateObject private var ui = TapPickerUIState()
 
+    private let templates: [(name: String, ids: [String])] = [
+        ("Music", ["com.spotify.client", "com.apple.Music"]),
+        ("Browser", ["com.google.Chrome", "com.apple.Safari", "company.thebrowser.Browser"]),
+        ("Comms", ["com.hnc.Discord", "us.zoom.xos", "com.tinyspeck.slackmacgap"]),
+        ("Sounds", ["com.kitze.freedeck"])
+    ]
+
     public var body: some View {
         VStack(spacing: 10) {
             HStack {
-                Text("Add App Audio Channel (CoreAudio Process Tap)")
+                Text("Add App Audio Channel")
                     .font(.system(size: 14, weight: .bold))
                     .foregroundColor(Theme.text0)
                 Spacer()
-                Button("Refresh") { ui.apps = CoreAudioDevices.runningAppsForTapping() }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                Button("Refresh") {
+                    AppIconCache.shared.resetMissing()
+                    ui.apps = CoreAudioDevices.runningAppsForTapping()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
                 Button("Close") { dismiss() }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
             }
 
+            HStack(spacing: 6) {
+                ForEach(templates, id: \.name) { tmpl in
+                    Button(tmpl.name) {
+                        ui.groupName = tmpl.name
+                        ui.selectedBundleIDs = Set(tmpl.ids)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+                Spacer()
+            }
+
             List(ui.apps) { app in
+                let checked = ui.selectedBundleIDs.contains(app.bundleID)
                 HStack(spacing: 10) {
-                    Circle()
-                        .fill(app.isActiveAudio ? Theme.emerald : Theme.text2.opacity(0.4))
-                        .frame(width: 8, height: 8)
+                    Button {
+                        if checked {
+                            ui.selectedBundleIDs.remove(app.bundleID)
+                        } else {
+                            ui.selectedBundleIDs.insert(app.bundleID)
+                        }
+                    } label: {
+                        Image(systemName: checked ? "checkmark.square.fill" : "square")
+                            .font(.system(size: 14))
+                            .foregroundColor(checked ? Theme.cyan : Theme.text2)
+                    }
+                    .buttonStyle(.plain)
+
+                    AppIconStackView(
+                        apps: [TappedApp(bundleID: app.bundleID, appName: app.name)],
+                        size: 24
+                    )
 
                     VStack(alignment: .leading, spacing: 2) {
                         Text(app.name)
@@ -147,20 +186,40 @@ public struct AddAppTapSheet: View {
                             .foregroundColor(Theme.emerald)
                     }
 
-                    Button("Add Strip") {
+                    Button("Add") {
                         state.addAppTapChannel(bundleID: app.bundleID, appName: app.name)
+                        dismiss()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+            .listStyle(.inset)
+
+            if !ui.selectedBundleIDs.isEmpty {
+                HStack(spacing: 8) {
+                    TextField("Group name (e.g. Music, Browser, Comms)", text: $ui.groupName)
+                        .textFieldStyle(.roundedBorder)
+                        .controlSize(.small)
+                    Button("Add Group (\(ui.selectedBundleIDs.count))") {
+                        let byID = Dictionary(uniqueKeysWithValues: ui.apps.map { ($0.bundleID, $0.name) })
+                        let selected = ui.selectedBundleIDs.sorted().map { bid in
+                            TappedApp(bundleID: bid, appName: byID[bid] ?? bid)
+                        }
+                        state.addAppTapChannel(apps: selected, name: ui.groupName.isEmpty ? nil : ui.groupName)
                         dismiss()
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(Theme.cyan)
                     .controlSize(.small)
                 }
+                .padding(.top, 2)
             }
-            .listStyle(.inset)
         }
         .padding(14)
-        .frame(width: 500, height: 420)
+        .frame(width: 540, height: 480)
         .background(Theme.bg1)
+        .preferredColorScheme(.dark)
         .onAppear {
             ui.apps = CoreAudioDevices.runningAppsForTapping()
         }

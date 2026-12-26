@@ -29,6 +29,13 @@ public enum DriverStatus: Equatable {
         return false
     }
 
+    public var needsAttention: Bool {
+        switch self {
+        case .updateAvailable, .notInstalled, .installedNotLoaded: return true
+        case .upToDate: return false
+        }
+    }
+
     public var isLoaded: Bool {
         switch self {
         case .upToDate, .updateAvailable: return true
