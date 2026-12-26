@@ -1,20 +1,32 @@
 import SwiftUI
+import AppKit
 
 public enum Theme {
-    public static let bg0       = Color(hex: 0x0A0C10)
-    public static let bg1       = Color(hex: 0x11141C)
-    public static let bg2       = Color(hex: 0x171B26)
-    public static let bg3       = Color(hex: 0x1F2534)
-    public static let hairline  = Color(hex: 0x262D40)
-    public static let text0     = Color(hex: 0xF3F5FA)
-    public static let text1     = Color(hex: 0x98A2B8)
-    public static let text2     = Color(hex: 0x626C84)
+    // Astra 6.3 High Liquid Glass x GarageBand Studio Graphite Palette
+    public static let windowBg       = Color(hex: 0x101114)
+    public static let deckBg         = Color(hex: 0x16171B)
+    public static let raisedSurface  = Color(hex: 0x202126)
+    public static let controlSurface = Color(hex: 0x2D2F35)
+    public static let recessedTrack  = Color(hex: 0x0B0C0F)
 
-    public static let cyan      = Color(hex: 0x38BDF8)
-    public static let emerald   = Color(hex: 0x34D399)
-    public static let amber     = Color(hex: 0xFBBF24)
-    public static let coral     = Color(hex: 0xF87171)
-    public static let violet    = Color(hex: 0xA78BFA)
+    // Backwards-compatible aliases used across sheets/views
+    public static let bg0       = recessedTrack
+    public static let bg1       = windowBg
+    public static let bg2       = raisedSurface
+    public static let bg3       = controlSurface
+    public static let hairline  = Color.white.opacity(0.08)
+
+    public static let text0     = Color(hex: 0xF5F5F7)
+    public static let text1     = Color(hex: 0xA5A7AF)
+    public static let text2     = Color(hex: 0x737680)
+
+    // Semantic Bus & Status Accents
+    public static let cyan      = Color(hex: 0x64D2FF) // Monitor / Audition
+    public static let violet    = Color(hex: 0xBF9BFF) // Stream / ANE
+    public static let emerald   = Color(hex: 0x55D98A) // Signal / MicFX / Saved Processed
+    public static let amber     = Color(hex: 0xFFB84D) // Warning / Comp
+    public static let coral     = Color(hex: 0xFF6268) // Mute / Clip / Record
+    public static let silver    = Color(hex: 0xA5A7AF) // Raw Waveform
 
     public static let mono10 = Font.system(size: 10, weight: .medium, design: .monospaced)
     public static let mono11 = Font.system(size: 11, weight: .medium, design: .monospaced)
@@ -34,11 +46,317 @@ public extension Color {
 
     init(hexString: String) {
         let cleaned = hexString.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
-        var int: UInt64 = 0x38BDF8
+        var int: UInt64 = 0x64D2FF
         Scanner(string: cleaned).scanHexInt64(&int)
         self.init(hex: UInt32(int & 0xFFFFFF))
     }
 }
+
+// MARK: - Liquid Glass Material Helpers (macOS 26+ native with macOS 15 fallback)
+
+private struct VoxGlassModifier: ViewModifier {
+    let radius: CGFloat
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        if reduceTransparency {
+            content
+                .background(Theme.raisedSurface, in: shape)
+                .overlay {
+                    shape.strokeBorder(Theme.hairline, lineWidth: 0.75)
+                }
+        } else if #available(macOS 26.0, *) {
+            content.glassEffect(.regular, in: shape)
+        } else {
+            content
+                .background(.ultraThinMaterial, in: shape)
+                .overlay {
+                    shape.strokeBorder(
+                        LinearGradient(
+                            colors: [.white.opacity(0.18), .white.opacity(0.05)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 0.5
+                    )
+                }
+        }
+    }
+}
+
+public extension View {
+    func voxGlass(radius: CGFloat = 16) -> some View {
+        modifier(VoxGlassModifier(radius: radius))
+    }
+}
+
+public struct VoxGlassGroup<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+
+    public init(@ViewBuilder content: @escaping () -> Content) {
+        self.content = content
+    }
+
+    public var body: some View {
+        if #available(macOS 26.0, *) {
+            GlassEffectContainer {
+                content()
+            }
+        } else {
+            content()
+        }
+    }
+}
+
+// MARK: - Native Frameless Window Drag Surface
+
+public struct WindowDragArea: NSViewRepresentable {
+    public init() {}
+
+    public func makeNSView(context: Context) -> NSView {
+        DraggableWindowView()
+    }
+
+    public func updateNSView(_ nsView: NSView, context: Context) {}
+
+    private final class DraggableWindowView: NSView {
+        override var mouseDownCanMoveWindow: Bool { true }
+        override func mouseDown(with event: NSEvent) {
+            window?.performDrag(with: event)
+        }
+    }
+}
+
+// MARK: - GarageBand-Inspired Precision Rotary Knob
+
+public struct StudioKnob: View {
+    let label: String
+    @Binding var value: Float
+    let range: ClosedRange<Float>
+    let defaultValue: Float
+    let unit: String
+    let decimals: Int
+    let accent: Color
+    let size: CGFloat
+    let bipolar: Bool
+    let invertedDisplay: Bool
+    let bypassed: Bool
+    let onCommit: () -> Void
+
+    @State private var dragStartValue: Float? = nil
+    @State private var showNumericPopover: Bool = false
+    @State private var numericDraft: String = ""
+
+    public init(
+        label: String,
+        value: Binding<Float>,
+        range: ClosedRange<Float>,
+        defaultValue: Float? = nil,
+        unit: String = "",
+        decimals: Int = 1,
+        accent: Color = Theme.cyan,
+        size: CGFloat = 56,
+        bipolar: Bool = false,
+        invertedDisplay: Bool = false,
+        bypassed: Bool = false,
+        onCommit: @escaping () -> Void = {}
+    ) {
+        self.label = label
+        self._value = value
+        self.range = range
+        self.defaultValue = defaultValue ?? (bipolar ? 0 : range.lowerBound)
+        self.unit = unit
+        self.decimals = decimals
+        self.accent = accent
+        self.size = size
+        self.bipolar = bipolar
+        self.invertedDisplay = invertedDisplay
+        self.bypassed = bypassed
+        self.onCommit = onCommit
+    }
+
+    private var span: Float { max(0.0001, range.upperBound - range.lowerBound) }
+
+    private var normalized: Double {
+        let raw = Double(max(range.lowerBound, min(range.upperBound, value)) - range.lowerBound) / Double(span)
+        return invertedDisplay ? (1.0 - raw) : raw
+    }
+
+    private func valueFromNormalized(_ norm: Double) -> Float {
+        let clamped = max(0.0, min(1.0, norm))
+        let mapped = invertedDisplay ? (1.0 - clamped) : clamped
+        return range.lowerBound + Float(mapped) * span
+    }
+
+    private var formattedValue: String {
+        if unit == " dB" && bipolar && abs(value) >= 0.05 {
+            return String(format: "%+.\(decimals)f%@", value, unit)
+        }
+        return String(format: "%.\(decimals)f%@", value, unit)
+    }
+
+    public var body: some View {
+        let startDeg = 135.0
+        let sweepDeg = 270.0
+        let currentAngle = startDeg + normalized * sweepDeg
+        let activeColor = bypassed ? Theme.text2 : accent
+        let tickLen = max(7.0, size * 0.21)
+        let knobDia = size - 10
+        let arcStroke: CGFloat = size >= 48 ? 3.0 : 2.5
+
+        VStack(spacing: size >= 48 ? 5 : 3) {
+            ZStack {
+                // Recessed 270° track arc
+                ArcShape(startAngle: .degrees(startDeg), endAngle: .degrees(startDeg + sweepDeg))
+                    .stroke(Theme.recessedTrack, style: StrokeStyle(lineWidth: arcStroke, lineCap: .round))
+                    .frame(width: size, height: size)
+
+                // Active value arc
+                if bipolar {
+                    let zeroNormRaw = Double(max(range.lowerBound, min(range.upperBound, defaultValue)) - range.lowerBound) / Double(span)
+                    let zeroNorm = invertedDisplay ? (1.0 - zeroNormRaw) : zeroNormRaw
+                    let zeroDeg = startDeg + zeroNorm * sweepDeg
+                    let fromDeg = min(zeroDeg, currentAngle)
+                    let toDeg = max(zeroDeg, currentAngle)
+                    if abs(toDeg - fromDeg) > 0.8 {
+                        ArcShape(startAngle: .degrees(fromDeg), endAngle: .degrees(toDeg))
+                            .stroke(activeColor, style: StrokeStyle(lineWidth: arcStroke, lineCap: .round))
+                            .frame(width: size, height: size)
+                    }
+                } else if normalized > 0.004 {
+                    ArcShape(startAngle: .degrees(startDeg), endAngle: .degrees(currentAngle))
+                        .stroke(activeColor, style: StrokeStyle(lineWidth: arcStroke, lineCap: .round))
+                        .frame(width: size, height: size)
+                }
+
+                // Machined GarageBand-style knob cap
+                Circle()
+                    .fill(
+                        LinearGradient(
+                            colors: [Color(hex: 0x3B3D44), Color(hex: 0x24252A)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .frame(width: knobDia, height: knobDia)
+                    .shadow(color: .black.opacity(0.32), radius: 4, y: 2)
+                    .overlay {
+                        Circle()
+                            .strokeBorder(
+                                LinearGradient(
+                                    colors: [.white.opacity(0.18), .white.opacity(0.03)],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                ),
+                                lineWidth: 0.75
+                            )
+                    }
+
+                // White radial pointer tick
+                Capsule()
+                    .fill(bypassed ? Theme.text2 : Color.white.opacity(0.95))
+                    .frame(width: 2.0, height: tickLen)
+                    .offset(y: -(knobDia * 0.5 - tickLen * 0.5 - 3.0))
+                    .rotationEffect(.degrees(currentAngle + 90.0))
+            }
+            .frame(width: size + 4, height: size + 4)
+            .contentShape(Circle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { g in
+                        if dragStartValue == nil {
+                            dragStartValue = value
+                        }
+                        let startVal = dragStartValue ?? value
+                        let startNormRaw = Double(startVal - range.lowerBound) / Double(span)
+                        let startNorm = invertedDisplay ? (1.0 - startNormRaw) : startNormRaw
+                        let isFine = NSEvent.modifierFlags.contains(.shift)
+                        let travel: Double = isFine ? 1600.0 : 160.0
+                        let nextNorm = startNorm + Double(-g.translation.height) / travel
+                        value = valueFromNormalized(nextNorm)
+                    }
+                    .onEnded { _ in
+                        dragStartValue = nil
+                        onCommit()
+                    }
+            )
+            .onTapGesture(count: 2) {
+                value = max(range.lowerBound, min(range.upperBound, defaultValue))
+                onCommit()
+            }
+
+            VStack(spacing: 1) {
+                Text(label)
+                    .font(.system(size: size >= 48 ? 11 : 10, weight: .medium))
+                    .foregroundColor(bypassed ? Theme.text2 : Theme.text1)
+                    .lineLimit(1)
+
+                Button {
+                    numericDraft = String(format: "%.\(decimals)f", value)
+                    showNumericPopover = true
+                } label: {
+                    Text(formattedValue)
+                        .font(.system(size: size >= 48 ? 11 : 10, weight: .medium, design: .monospaced))
+                        .foregroundColor(bypassed ? Theme.text2 : Theme.text0)
+                        .monospacedDigit()
+                }
+                .buttonStyle(.plain)
+                .popover(isPresented: $showNumericPopover, arrowEdge: .bottom) {
+                    VStack(spacing: 8) {
+                        Text(label)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(Theme.text0)
+                        TextField("", text: $numericDraft, onCommit: {
+                            if let parsed = Float(numericDraft.trimmingCharacters(in: .whitespaces)) {
+                                value = max(range.lowerBound, min(range.upperBound, parsed))
+                                onCommit()
+                            }
+                            showNumericPopover = false
+                        })
+                        .textFieldStyle(.roundedBorder)
+                        .font(Theme.mono11)
+                        .frame(width: 96)
+                    }
+                    .padding(10)
+                    .background(Theme.raisedSurface)
+                }
+            }
+        }
+        .opacity(bypassed ? 0.55 : 1.0)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(label)
+        .accessibilityValue(formattedValue)
+        .accessibilityAdjustableAction { direction in
+            let step = span / 25.0
+            switch direction {
+            case .increment:
+                value = max(range.lowerBound, min(range.upperBound, value + (invertedDisplay ? -step : step)))
+                onCommit()
+            case .decrement:
+                value = max(range.lowerBound, min(range.upperBound, value + (invertedDisplay ? step : -step)))
+                onCommit()
+            @unknown default:
+                break
+            }
+        }
+    }
+}
+
+private struct ArcShape: Shape {
+    let startAngle: Angle
+    let endAngle: Angle
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        let radius = min(rect.width, rect.height) * 0.5
+        path.addArc(center: center, radius: radius, startAngle: startAngle, endAngle: endAngle, clockwise: false)
+        return path
+    }
+}
+
+// MARK: - Studio Sliders & Cards
 
 public struct StudioSliderRow: View {
     let label: String
@@ -47,25 +365,35 @@ public struct StudioSliderRow: View {
     let unit: String
     let decimals: Int
     let accent: Color
+    let onCommit: (() -> Void)?
 
-    public init(label: String, value: Binding<Float>, range: ClosedRange<Float>, unit: String = "", decimals: Int = 1, accent: Color = Theme.cyan) {
+    public init(
+        label: String,
+        value: Binding<Float>,
+        range: ClosedRange<Float>,
+        unit: String = "",
+        decimals: Int = 1,
+        accent: Color = Theme.cyan,
+        onCommit: (() -> Void)? = nil
+    ) {
         self.label = label
         self._value = value
         self.range = range
         self.unit = unit
         self.decimals = decimals
         self.accent = accent
+        self.onCommit = onCommit
     }
 
     public var body: some View {
-        VStack(spacing: 3) {
+        VStack(spacing: 4) {
             HStack {
                 Text(label)
-                    .font(.system(size: 10, weight: .medium))
+                    .font(.system(size: 11, weight: .regular))
                     .foregroundColor(Theme.text1)
                 Spacer()
                 Text(String(format: "%.\(decimals)f%@", value, unit))
-                    .font(Theme.mono10)
+                    .font(Theme.mono11)
                     .foregroundColor(Theme.text0)
                     .monospacedDigit()
             }
@@ -74,10 +402,13 @@ public struct StudioSliderRow: View {
                     get: { Double(value) },
                     set: { value = Float($0) }
                 ),
-                in: Double(range.lowerBound)...Double(range.upperBound)
+                in: Double(range.lowerBound)...Double(range.upperBound),
+                onEditingChanged: { editing in
+                    if !editing { onCommit?() }
+                }
             )
             .tint(accent)
-            .controlSize(.mini)
+            .controlSize(.small)
         }
     }
 }
@@ -98,37 +429,37 @@ public struct ModuleCard<Content: View>: View {
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 7) {
                 if let enabled = enabled {
                     Button(action: { enabled.wrappedValue.toggle() }) {
                         Circle()
                             .fill(enabled.wrappedValue ? accent : Theme.text2.opacity(0.35))
                             .frame(width: 8, height: 8)
-                            .shadow(color: enabled.wrappedValue ? accent.opacity(0.6) : .clear, radius: 4)
                     }
                     .buttonStyle(.plain)
                 }
                 Text(title)
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.system(size: 12, weight: .semibold))
                     .foregroundColor((enabled?.wrappedValue ?? true) ? Theme.text0 : Theme.text2)
                 Spacer()
                 if let badge = badge {
                     Text(badge)
                         .font(Theme.mono10)
                         .foregroundColor(accent)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(accent.opacity(0.14))
-                        .cornerRadius(4)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(accent.opacity(0.14), in: Capsule())
                 }
             }
             content()
-                .opacity((enabled?.wrappedValue ?? true) ? 1.0 : 0.42)
+                .opacity((enabled?.wrappedValue ?? true) ? 1.0 : 0.45)
         }
-        .padding(10)
-        .background(Theme.bg2)
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Theme.hairline, lineWidth: 1))
-        .cornerRadius(8)
+        .padding(12)
+        .background(Theme.raisedSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Theme.hairline, lineWidth: 0.75)
+        }
     }
 }

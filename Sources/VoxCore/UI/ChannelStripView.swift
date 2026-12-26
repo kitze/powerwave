@@ -1,8 +1,5 @@
 import SwiftUI
-
-private final class StripUIState: ObservableObject {
-    @Published var activeBus: BusID = .monitor
-}
+import AppKit
 
 private struct ChannelLiveLED: View {
     @ObservedObject var meters: MeterBus
@@ -15,7 +12,7 @@ private struct ChannelLiveLED: View {
             peakR: m.outputPeakR,
             rmsL: m.rmsL,
             rmsR: m.rmsR,
-            segments: 22
+            segments: 32
         )
     }
 }
@@ -27,246 +24,473 @@ private struct ChannelLiveLUFS: View {
     var body: some View {
         let lufs = (meters.channelMeters[channelID] ?? MeterData()).lufs
         Text(lufs <= -69 ? "--" : String(format: "%.0f", lufs))
-            .font(.system(size: 8, design: .monospaced))
+            .font(.system(size: 9, weight: .medium, design: .monospaced))
             .foregroundColor(Theme.text2)
             .monospacedDigit()
-            .frame(width: 24, alignment: .trailing)
+            .frame(width: 28, alignment: .center)
     }
 }
 
-/// Vertical Wave-Link-style mixer channel strip with independent Monitor / Stream / MicFX routing
+/// Iconic Wave Link-style Dual-Mix Channel Strip (Headphones Monitor + Stream Output side by side)
 public struct ChannelStripView: View {
     @Binding var channel: ChannelModel
     let meters: MeterBus
     let isSelected: Bool
     let errorMessage: String?
+    let latencyMs: Double
+    let skippedPlugins: [String]
     let onSelect: () -> Void
     let onChange: () -> Void
     let onDelete: (() -> Void)?
 
-    @StateObject private var ui = StripUIState()
+    @State private var showRoutingPopover: Bool = false
+
+    public init(
+        channel: Binding<ChannelModel>,
+        meters: MeterBus,
+        isSelected: Bool,
+        errorMessage: String?,
+        latencyMs: Double = 0,
+        skippedPlugins: [String] = [],
+        onSelect: @escaping () -> Void,
+        onChange: @escaping () -> Void,
+        onDelete: (() -> Void)?
+    ) {
+        self._channel = channel
+        self.meters = meters
+        self.isSelected = isSelected
+        self.errorMessage = errorMessage
+        self.latencyMs = latencyMs
+        self.skippedPlugins = skippedPlugins
+        self.onSelect = onSelect
+        self.onChange = onChange
+        self.onDelete = onDelete
+    }
 
     public var body: some View {
         let accent = Color(hexString: channel.accentHex)
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
 
         VStack(spacing: 8) {
-            // Header
-            HStack(spacing: 4) {
-                Image(systemName: channel.sfSymbol)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(accent)
-                Text(channel.name)
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundColor(Theme.text0)
-                    .lineLimit(1)
-                Spacer(minLength: 2)
-                if let onDelete = onDelete {
-                    Button(action: onDelete) {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 8, weight: .bold))
-                            .foregroundColor(Theme.text2)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-
-            // Source sub-badge
-            HStack(spacing: 4) {
-                Circle()
-                    .fill(errorMessage == nil ? Theme.emerald : Theme.amber)
-                    .frame(width: 5, height: 5)
-                Text(sourceTag)
-                    .font(.system(size: 9, weight: .medium, design: .monospaced))
-                    .foregroundColor(errorMessage == nil ? Theme.text2 : Theme.amber)
-                    .lineLimit(1)
-                Spacer()
-            }
-            .help(errorMessage ?? "Audio source active")
-
-            // Bus selector tabs (MON / STR / MFX)
-            HStack(spacing: 2) {
-                ForEach(BusID.allCases) { bus in
-                    let muted = channel.isMuted(for: bus)
-                    Button(action: { ui.activeBus = bus }) {
-                        Text(bus.shortLabel)
-                            .font(.system(size: 9, weight: .bold, design: .monospaced))
-                            .foregroundColor(ui.activeBus == bus ? Theme.bg0 : (muted ? Theme.coral : Theme.text1))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 3)
-                            .background(ui.activeBus == bus ? accent : Theme.bg0)
-                            .cornerRadius(4)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-
-            // Fader + isolated 24fps Stereo LED Meter
-            HStack(spacing: 10) {
-                VerticalStudioFader(
-                    value: Binding(
-                        get: { channel.volume(for: ui.activeBus) },
-                        set: {
-                            channel.setVolume($0, for: ui.activeBus)
-                            onChange()
+            // 36pt Header
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Image(systemName: channel.sfSymbol)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(accent)
+                    Text(channel.name)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(Theme.text0)
+                        .lineLimit(1)
+                    Spacer(minLength: 2)
+                    if let onDelete = onDelete {
+                        Button(action: onDelete) {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundColor(Theme.text2)
                         }
-                    ),
-                    accent: channel.isMuted(for: ui.activeBus) ? Theme.text2 : accent
-                )
-                .frame(width: 28)
-
-                ChannelLiveLED(meters: meters, channelID: channel.id)
-                    .frame(width: 14)
+                        .buttonStyle(.plain)
+                        .help("Remove app channel")
+                    } else if errorMessage != nil {
+                        Circle()
+                            .fill(Theme.amber)
+                            .frame(width: 6, height: 6)
+                            .help(errorMessage ?? "Channel warning")
+                    }
+                }
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(errorMessage == nil ? Theme.emerald : Theme.amber)
+                        .frame(width: 5, height: 5)
+                    Text(sourceTag)
+                        .font(.system(size: 10, weight: .regular))
+                        .foregroundColor(errorMessage == nil ? Theme.text2 : Theme.amber)
+                        .lineLimit(1)
+                    Spacer()
+                }
             }
-            .frame(height: 156)
+            .frame(height: 36)
 
-            // Volume dB readout + Link button
-            HStack {
-                Text(volumeLabel(channel.volume(for: ui.activeBus)))
-                    .font(Theme.mono10)
-                    .foregroundColor(Theme.text1)
-                    .monospacedDigit()
-                Spacer()
+            // Dual Mix Header Row: Headphones | Link | Stream
+            HStack(spacing: 0) {
+                Image(systemName: "headphones")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(channel.mutedMonitor ? Theme.coral : Theme.cyan)
+                    .frame(width: 52)
                 Button(action: {
                     channel.linkMonitorStream.toggle()
                     onChange()
                 }) {
                     Image(systemName: channel.linkMonitorStream ? "link" : "link.badge.plus")
-                        .font(.system(size: 9, weight: .semibold))
+                        .font(.system(size: 10, weight: .semibold))
                         .foregroundColor(channel.linkMonitorStream ? Theme.cyan : Theme.text2)
+                        .frame(width: 24, height: 20)
+                        .background(
+                            channel.linkMonitorStream ? Theme.cyan.opacity(0.14) : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        )
                 }
                 .buttonStyle(.plain)
-                .help("Link Monitor & Stream volumes")
+                .frame(width: 32)
+                .help(channel.linkMonitorStream ? "Unlink Monitor & Stream levels" : "Link Monitor & Stream levels")
+
+                Image(systemName: "dot.radiowaves.left.and.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(channel.mutedStream ? Theme.coral : Theme.violet)
+                    .frame(width: 52)
             }
 
-            // Mute / Solo
+            // Dual Faders + Center 32-seg Stereo LED Meter
+            HStack(spacing: 0) {
+                VerticalStudioFader(
+                    value: Binding(
+                        get: { channel.volume(for: .monitor) },
+                        set: {
+                            channel.setVolume($0, for: .monitor)
+                            onChange()
+                        }
+                    ),
+                    accent: channel.mutedMonitor ? Theme.text2 : Theme.cyan
+                )
+                .frame(width: 52)
+
+                ChannelLiveLED(meters: meters, channelID: channel.id)
+                    .frame(width: 14)
+                    .frame(width: 32)
+
+                VerticalStudioFader(
+                    value: Binding(
+                        get: { channel.volume(for: .stream) },
+                        set: {
+                            channel.setVolume($0, for: .stream)
+                            onChange()
+                        }
+                    ),
+                    accent: channel.mutedStream ? Theme.text2 : Theme.violet
+                )
+                .frame(width: 52)
+            }
+            .frame(minHeight: 220, maxHeight: .infinity)
+
+            // dB Readouts + LUFS
+            HStack(spacing: 0) {
+                Text(volumeLabel(channel.monitorVolume))
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .foregroundColor(channel.mutedMonitor ? Theme.text2 : Theme.text1)
+                    .monospacedDigit()
+                    .frame(width: 52)
+
+                ChannelLiveLUFS(meters: meters, channelID: channel.id)
+                    .frame(width: 32)
+
+                Text(volumeLabel(channel.streamVolume))
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .foregroundColor(channel.mutedStream ? Theme.text2 : Theme.text1)
+                    .monospacedDigit()
+                    .frame(width: 52)
+            }
+
+            // Independent Mute / Solo Buttons (44 x 30 pt targets)
             HStack(spacing: 4) {
-                let isMuted = channel.isMuted(for: ui.activeBus)
                 Button(action: {
-                    channel.setMuted(!isMuted, for: ui.activeBus)
+                    channel.mutedMonitor.toggle()
                     onChange()
                 }) {
-                    Text("M")
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .foregroundColor(isMuted ? Theme.bg0 : Theme.text1)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 4)
-                        .background(isMuted ? Theme.coral : Theme.bg0)
-                        .cornerRadius(4)
+                    Image(systemName: channel.mutedMonitor ? "speaker.slash.fill" : "headphones")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(channel.mutedMonitor ? Theme.coral : Theme.cyan)
+                        .frame(width: 44, height: 30)
+                        .background(
+                            channel.mutedMonitor ? Theme.coral.opacity(0.18) : Theme.controlSurface,
+                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        )
                 }
                 .buttonStyle(.plain)
+                .help("Mute Headphones (Monitor)")
 
                 Button(action: {
                     channel.solo.toggle()
                     onChange()
                 }) {
                     Text("S")
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .foregroundColor(channel.solo ? Theme.bg0 : Theme.text1)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 4)
-                        .background(channel.solo ? Theme.amber : Theme.bg0)
-                        .cornerRadius(4)
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(channel.solo ? Theme.windowBg : Theme.text2)
+                        .frame(width: 30, height: 30)
+                        .background(
+                            channel.solo ? Theme.amber : Theme.controlSurface,
+                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        )
+                }
+                .buttonStyle(.plain)
+                .help("Solo channel")
+
+                Button(action: {
+                    channel.mutedStream.toggle()
+                    onChange()
+                }) {
+                    Image(systemName: channel.mutedStream ? "speaker.slash.fill" : "dot.radiowaves.left.and.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(channel.mutedStream ? Theme.coral : Theme.violet)
+                        .frame(width: 44, height: 30)
+                        .background(
+                            channel.mutedStream ? Theme.coral.opacity(0.18) : Theme.controlSurface,
+                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        )
+                }
+                .buttonStyle(.plain)
+                .help("Mute Stream output")
+            }
+
+            Divider()
+                .overlay(Theme.hairline)
+
+            // Compact Footer: Tap Mode (hardware) or FX count + MicFX Bus Popover
+            HStack(spacing: 6) {
+                if channel.kind.isHardware {
+                    Menu {
+                        ForEach(MonitorTapMode.allCases) { mode in
+                            Button {
+                                channel.monitorTapMode = mode
+                                onChange()
+                            } label: {
+                                if channel.monitorTapMode == mode {
+                                    Label(mode.label, systemImage: "checkmark")
+                                } else {
+                                    Text(mode.label)
+                                }
+                            }
+                        }
+                        Divider()
+                        Text(String(format: "Monitor latency: %.1f ms", latencyMs))
+                        if !skippedPlugins.isEmpty {
+                            Text("Skips: \(skippedPlugins.joined(separator: ", "))")
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(tapButtonLabel(channel.monitorTapMode))
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8, weight: .semibold))
+                        }
+                        .foregroundColor(channel.monitorTapMode == .full ? Theme.amber : Theme.cyan)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(Theme.controlSurface, in: Capsule())
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                } else {
+                    let activeFX = channel.fxSlots.filter { !$0.bypassed }.count
+                    Text(activeFX > 0 ? "FX \(activeFX)" : "Tap")
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .foregroundColor(Theme.text2)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(Theme.controlSurface.opacity(0.65), in: Capsule())
+                }
+
+                Spacer()
+
+                Button {
+                    showRoutingPopover.toggle()
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(channel.mutedMicFX ? Theme.coral : Theme.text1)
+                        .frame(width: 24, height: 22)
+                        .background(Theme.controlSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .help("MicFX Bus Routing")
+                .popover(isPresented: $showRoutingPopover, arrowEdge: .bottom) {
+                    micFXRoutingPopover
+                }
+            }
+        }
+        .padding(10)
+        .frame(width: 156)
+        .frame(maxHeight: .infinity)
+        .background {
+            shape.fill(Theme.raisedSurface)
+            if isSelected {
+                shape.fill(accent.opacity(0.05))
+            }
+        }
+        .overlay {
+            shape.strokeBorder(isSelected ? accent : Theme.hairline, lineWidth: isSelected ? 1.5 : 0.75)
+        }
+        .contentShape(shape)
+        .onTapGesture { onSelect() }
+    }
+
+    private var micFXRoutingPopover: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Image(systemName: "waveform.badge.mic")
+                    .foregroundColor(Theme.emerald)
+                Text("VoxCore MicFX Send")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(Theme.text0)
+                Spacer()
+                Button {
+                    channel.mutedMicFX.toggle()
+                    onChange()
+                } label: {
+                    Image(systemName: channel.mutedMicFX ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                        .font(.system(size: 11))
+                        .foregroundColor(channel.mutedMicFX ? Theme.coral : Theme.emerald)
                 }
                 .buttonStyle(.plain)
             }
 
-            // Status pills (Tap mode / ANE + FX count + LUFS)
-            HStack(spacing: 4) {
-                if ui.activeBus == .monitor && channel.kind.isHardware {
-                    Text(channel.monitorTapMode.shortLabel)
-                        .font(.system(size: 8, weight: .bold, design: .monospaced))
-                        .foregroundColor(channel.monitorTapMode == .full ? Theme.amber : Theme.cyan)
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 1)
-                        .background((channel.monitorTapMode == .full ? Theme.amber : Theme.cyan).opacity(0.16))
-                        .cornerRadius(3)
-                } else if channel.voiceIsolationEnabled {
-                    Text("ANE")
-                        .font(.system(size: 8, weight: .bold, design: .monospaced))
-                        .foregroundColor(Theme.violet)
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 1)
-                        .background(Theme.violet.opacity(0.16))
-                        .cornerRadius(3)
-                }
-                Text("FX \(channel.fxSlots.filter { !$0.bypassed }.count)")
-                    .font(.system(size: 8, weight: .semibold, design: .monospaced))
-                    .foregroundColor(Theme.text2)
-                    .padding(.horizontal, 4)
-                    .padding(.vertical, 1)
-                    .background(Theme.bg0)
-                    .cornerRadius(3)
-                Spacer()
-                ChannelLiveLUFS(meters: meters, channelID: channel.id)
-            }
+            StudioSliderRow(
+                label: "Send Level",
+                value: Binding(
+                    get: { channel.micFXVolume },
+                    set: {
+                        channel.setVolume($0, for: .micFX)
+                        onChange()
+                    }
+                ),
+                range: 0...1.5,
+                unit: "",
+                decimals: 2,
+                accent: channel.mutedMicFX ? Theme.text2 : Theme.emerald
+            )
+
+            Text(volumeLabel(channel.micFXVolume) + " dB")
+                .font(Theme.mono10)
+                .foregroundColor(Theme.text2)
+                .monospacedDigit()
         }
-        .padding(9)
-        .frame(width: 118)
-        .background(isSelected ? Theme.bg2 : Theme.bg1)
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(isSelected ? accent : Theme.hairline, lineWidth: isSelected ? 1.5 : 1)
-        )
-        .cornerRadius(10)
-        .contentShape(Rectangle())
-        .onTapGesture { onSelect() }
+        .padding(12)
+        .frame(width: 220)
+        .background(Theme.raisedSurface)
+    }
+
+    private func tapButtonLabel(_ mode: MonitorTapMode) -> String {
+        switch mode {
+        case .raw: return "Raw"
+        case .dspOnly: return "DSP"
+        case .lowLatencyPlugins: return "Low-Lat"
+        case .full: return "Full"
+        }
     }
 
     private var sourceTag: String {
         switch channel.kind {
         case .hardwareInput(_, let mode): return mode.shortName
-        case .appTap(_, _): return errorMessage == nil ? "TAP" : "IDLE"
+        case .appTap(_, _): return errorMessage == nil ? "App Tap" : "Idle"
         }
     }
 
     private func volumeLabel(_ v: Float) -> String {
-        if v <= 0.001 { return "-∞ dB" }
+        if v <= 0.001 { return "-∞" }
         let db = 20.0 * log10f(v)
         return String(format: "%+.1f", db)
     }
 }
 
-/// Custom draggable vertical hardware console fader
+/// GarageBand-style perceptual vertical fader (unity 0 dB at 80% travel, max +3.52 dB)
 public struct VerticalStudioFader: View {
     @Binding var value: Float // 0.0 ... 1.5 (unity = 1.0)
     let accent: Color
+
+    @State private var dragStartNorm: Double? = nil
+
+    public init(value: Binding<Float>, accent: Color) {
+        self._value = value
+        self.accent = accent
+    }
+
+    /// Maps linear gain `0...1.5` into normalized fader travel `0...1` with unity `1.0` at `0.80`.
+    private static func gainToNorm(_ gain: Float) -> Double {
+        let g = Double(max(0.0, min(1.5, gain)))
+        if g <= 1.0 {
+            return pow(g, 0.5) * 0.80
+        }
+        return 0.80 + ((g - 1.0) / 0.5) * 0.20
+    }
+
+    private static func normToGain(_ norm: Double) -> Float {
+        let n = max(0.0, min(1.0, norm))
+        if n <= 0.80 {
+            let t = n / 0.80
+            return Float(t * t)
+        }
+        return Float(1.0 + ((n - 0.80) / 0.20) * 0.5)
+    }
 
     public var body: some View {
         GeometryReader { geo in
             let h = geo.size.height
             let w = geo.size.width
-            let norm = CGFloat(max(0, min(1, value / 1.5)))
-            let thumbY = h * (1.0 - norm)
-            let unityY = h * (1.0 - CGFloat(1.0 / 1.5))
+            let thumbH: CGFloat = 18
+            let usableH = max(1, h - thumbH)
+            let norm = Self.gainToNorm(value)
+            let thumbCenterY = thumbH * 0.5 + usableH * CGFloat(1.0 - norm)
+            let unityY = thumbH * 0.5 + usableH * CGFloat(1.0 - 0.80)
 
             ZStack {
-                RoundedRectangle(cornerRadius: 2)
-                    .fill(Theme.bg0)
-                    .frame(width: 5)
+                // Recessed track
+                Capsule()
+                    .fill(Theme.recessedTrack)
+                    .frame(width: 6, height: h - 4)
 
+                // Unity 0 dB tick
                 Rectangle()
-                    .fill(Theme.text2.opacity(0.6))
-                    .frame(width: 14, height: 1)
+                    .fill(Theme.text2.opacity(0.65))
+                    .frame(width: 22, height: 1)
                     .position(x: w / 2, y: unityY)
 
-                RoundedRectangle(cornerRadius: 2)
-                    .fill(accent.opacity(0.8))
-                    .frame(width: 5, height: max(0, h - thumbY))
-                    .position(x: w / 2, y: thumbY + (h - thumbY) / 2)
+                // Active fill bar
+                let fillH = max(0, (h - 2) - thumbCenterY)
+                Capsule()
+                    .fill(accent.opacity(0.88))
+                    .frame(width: 6, height: fillH)
+                    .position(x: w / 2, y: thumbCenterY + fillH * 0.5)
 
-                RoundedRectangle(cornerRadius: 3)
-                    .fill(Theme.bg3)
-                    .overlay(RoundedRectangle(cornerRadius: 3).stroke(Theme.text1.opacity(0.6), lineWidth: 1))
-                    .overlay(Rectangle().fill(accent).frame(width: 14, height: 2))
-                    .frame(width: 22, height: 12)
-                    .position(x: w / 2, y: max(6, min(h - 6, thumbY)))
+                // Machined 30 x 18 pt fader cap
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [Color(hex: 0x43464E), Color(hex: 0x26282E)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .frame(width: 30, height: thumbH)
+                    .shadow(color: .black.opacity(0.4), radius: 3, y: 1.5)
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.75)
+                    }
+                    .overlay {
+                        Capsule()
+                            .fill(accent)
+                            .frame(width: 18, height: 2)
+                    }
+                    .position(x: w / 2, y: thumbCenterY)
             }
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { g in
-                        let frac = Float(1.0 - max(0, min(1, g.location.y / max(1, h))))
-                        value = frac * 1.5
+                        let isFine = NSEvent.modifierFlags.contains(.shift)
+                        if dragStartNorm == nil {
+                            dragStartNorm = Self.gainToNorm(value)
+                        }
+                        if isFine, let start = dragStartNorm {
+                            let next = start + Double(-g.translation.height) / Double(usableH * 5.0)
+                            value = Self.normToGain(next)
+                        } else {
+                            let rawNorm = 1.0 - Double(g.location.y - thumbH * 0.5) / Double(usableH)
+                            value = Self.normToGain(rawNorm)
+                        }
+                    }
+                    .onEnded { _ in
+                        dragStartNorm = nil
                     }
             )
             .onTapGesture(count: 2) {
@@ -282,20 +506,21 @@ private struct BusLiveLED: View {
 
     var body: some View {
         let m = meters.busMeters[bus] ?? MeterData()
-        StereoLEDMeter(
+        HorizontalStereoLEDMeter(
             peakL: m.outputPeakL,
             peakR: m.outputPeakR,
             rmsL: m.rmsL,
             rmsR: m.rmsR,
-            segments: 12
+            segments: 18
         )
     }
 }
 
-/// Compact Master Bus Output Strip (Monitor / Stream / MicFX)
-public struct MasterBusCard: View {
+/// Streamlined horizontal master bus cell inside the 72pt Master Footer
+public struct MasterBusFooterCell: View {
     let title: String
     let subtitle: String
+    let icon: String
     let accent: Color
     let active: Bool
     let bus: BusID
@@ -303,43 +528,126 @@ public struct MasterBusCard: View {
     @Binding var muted: Bool
     let meters: MeterBus
     let onChange: () -> Void
+    let outputDevices: [CoreAudioDeviceInfo]?
+    let selectedOutputUID: String?
+    let onSelectOutput: ((String) -> Void)?
+
+    public init(
+        title: String,
+        subtitle: String,
+        icon: String,
+        accent: Color,
+        active: Bool,
+        bus: BusID,
+        volume: Binding<Float>,
+        muted: Binding<Bool>,
+        meters: MeterBus,
+        onChange: @escaping () -> Void,
+        outputDevices: [CoreAudioDeviceInfo]? = nil,
+        selectedOutputUID: String? = nil,
+        onSelectOutput: ((String) -> Void)? = nil
+    ) {
+        self.title = title
+        self.subtitle = subtitle
+        self.icon = icon
+        self.accent = accent
+        self.active = active
+        self.bus = bus
+        self._volume = volume
+        self._muted = muted
+        self.meters = meters
+        self.onChange = onChange
+        self.outputDevices = outputDevices
+        self.selectedOutputUID = selectedOutputUID
+        self.onSelectOutput = onSelectOutput
+    }
 
     public var body: some View {
-        HStack(spacing: 8) {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(active ? accent : Theme.text2.opacity(0.4))
-                        .frame(width: 6, height: 6)
-                    Text(title)
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundColor(Theme.text0)
-                    Spacer()
-                    Button(action: { muted.toggle(); onChange() }) {
-                        Image(systemName: muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                            .font(.system(size: 10))
-                            .foregroundColor(muted ? Theme.coral : Theme.text1)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 7) {
+                Circle()
+                    .fill(active ? accent : Theme.text2.opacity(0.4))
+                    .frame(width: 6, height: 6)
+                Image(systemName: icon)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(muted ? Theme.coral : accent)
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(Theme.text0)
+
+                if let devices = outputDevices, let onSelect = onSelectOutput, !devices.isEmpty {
+                    Menu {
+                        ForEach(devices) { dev in
+                            Button {
+                                onSelect(dev.uid)
+                            } label: {
+                                if dev.uid == selectedOutputUID {
+                                    Label(dev.name, systemImage: "checkmark")
+                                } else {
+                                    Text(dev.name)
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(subtitle)
+                                .lineLimit(1)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 8, weight: .semibold))
+                        }
+                        .font(.system(size: 11))
+                        .foregroundColor(Theme.text1)
                     }
-                    .buttonStyle(.plain)
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text(subtitle)
+                        .font(.system(size: 11))
+                        .foregroundColor(Theme.text2)
+                        .lineLimit(1)
                 }
-                Text(subtitle)
-                    .font(.system(size: 9, design: .monospaced))
-                    .foregroundColor(Theme.text2)
-                    .lineLimit(1)
+
+                Spacer(minLength: 4)
+
+                Text(volumeDbLabel)
+                    .font(Theme.mono10)
+                    .foregroundColor(muted ? Theme.text2 : Theme.text1)
+                    .monospacedDigit()
+                    .frame(width: 46, alignment: .trailing)
+
+                Button(action: { muted.toggle(); onChange() }) {
+                    Image(systemName: muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                        .font(.system(size: 11))
+                        .foregroundColor(muted ? Theme.coral : Theme.text1)
+                        .frame(width: 26, height: 22)
+                        .background(
+                            muted ? Theme.coral.opacity(0.18) : Theme.controlSurface,
+                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+
+            HStack(spacing: 10) {
                 Slider(
                     value: Binding(get: { Double(volume) }, set: { volume = Float($0); onChange() }),
                     in: 0...1.5
                 )
                 .tint(muted ? Theme.text2 : accent)
-                .controlSize(.mini)
-            }
+                .controlSize(.small)
 
-            BusLiveLED(meters: meters, bus: bus)
-                .frame(width: 10, height: 46)
+                BusLiveLED(meters: meters, bus: bus)
+                    .frame(width: 108, height: 10)
+            }
         }
-        .padding(8)
-        .background(Theme.bg2)
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Theme.hairline, lineWidth: 1))
-        .cornerRadius(8)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var volumeDbLabel: String {
+        if volume <= 0.001 { return "-∞ dB" }
+        return String(format: "%+.1f dB", 20.0 * log10f(volume))
     }
 }

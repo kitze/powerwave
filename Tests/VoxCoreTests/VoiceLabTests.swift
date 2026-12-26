@@ -144,4 +144,72 @@ final class VoiceLabTests: XCTestCase {
         XCTAssertTrue(store.loadAllTakes().isEmpty)
         XCTAssertTrue(store.readIndexEntries().isEmpty)
     }
+
+    func testWaveformEnvelopeLiveAuditionAnd96kHzCapacity() {
+        let sr = 48000.0
+        let frames = 24000 // 0.5s
+        let rawL = (0..<frames).map { i -> Float in
+            let t = Float(i) / Float(sr)
+            return sinf(2 * .pi * 45 * t) * 0.4 + sinf(2 * .pi * 1000 * t) * 0.15
+        }
+
+        // 1. Waveform envelope
+        let env = VoiceLabWaveform.buildEnvelope(left: rawL, right: rawL, buckets: 120)
+        XCTAssertEqual(env.count, 120)
+        XCTAssertTrue(env.allSatisfy { $0.max >= $0.min && $0.rms >= 0 })
+
+        // 2. Offline audition renderer differs cleanly between Raw Bypass and Broadcast preset
+        var bypassDSP = DSPSettingsModel()
+        bypassDSP.bypassAll = true
+        let rawAud = VoiceLabAuditionRenderer.renderAudition(rawL: rawL, rawR: rawL, sampleRate: sr, dsp: bypassDSP, buckets: 120)
+        let bcastAud = VoiceLabAuditionRenderer.renderAudition(rawL: rawL, rawR: rawL, sampleRate: sr, dsp: SM7BPresets.all[0].dsp, buckets: 120)
+        XCTAssertEqual(bcastAud.waveform.count, 120)
+        XCTAssertLessThan(bcastAud.metrics.sub70HzPct, rawAud.metrics.sub70HzPct)
+
+        // 3. Live real-time CVoxDSP audition engine + master mute gain=0 + seek + loop
+        let rec = VoiceLabRecorder()
+        rec.prepareAuditionEngine(sampleRate: sr, dsp: SM7BPresets.all[0].dsp)
+        rec.loadPlaybackTakeA(rawL: rawL, rawR: rawL, procL: rawL, procR: rawL, sourceSampleRate: sr, playbackSampleRate: sr)
+        rec.loopEnabled = true
+        rec.setLoopRange(start: 0.2, end: 0.8)
+        rec.startPlayback(slot: .takeAAudition)
+        rec.seek(toFraction: 0.25)
+
+        // Muted master gain = 0 produces silence
+        var outL = [Float](repeating: 0, count: 512)
+        var outR = [Float](repeating: 0, count: 512)
+        outL.withUnsafeMutableBufferPointer { lPtr in
+            outR.withUnsafeMutableBufferPointer { rPtr in
+                rec.mixPlayback(left: lPtr.baseAddress!, right: rPtr.baseAddress!, frames: 512, gain: 0.0)
+            }
+        }
+        XCTAssertEqual(outL.map { abs($0) }.max() ?? 0, 0.0, accuracy: 1e-6)
+
+        // Audible master gain = 1.0 produces processed audio + click-free crossfade on preset switch
+        rec.updateAuditionDSP(SM7BPresets.all[1].dsp, crossfade: true)
+        outL = [Float](repeating: 0, count: 1024)
+        outR = [Float](repeating: 0, count: 1024)
+        outL.withUnsafeMutableBufferPointer { lPtr in
+            outR.withUnsafeMutableBufferPointer { rPtr in
+                rec.mixPlayback(left: lPtr.baseAddress!, right: rPtr.baseAddress!, frames: 1024, gain: 1.0)
+            }
+        }
+        XCTAssertGreaterThan(outL.map { abs($0) }.max() ?? 0, 0.01)
+        XCTAssertTrue(rec.isPlaying, "Looping audition must keep playing")
+
+        // 4. 96 kHz recording capacity (10s must not cap at 7.5s)
+        let sr96 = 96000.0
+        rec.startRecording(durationSeconds: 10.0, sampleRate: sr96)
+        let block = [Float](repeating: 0.1, count: 9600) // 0.1s @ 96kHz
+        for _ in 0..<85 { // 8.5s > old 7.5s cap
+            block.withUnsafeBufferPointer { ptr in
+                rec.ingestAudio(rawL: ptr.baseAddress!, rawR: ptr.baseAddress!, procL: ptr.baseAddress!, procR: ptr.baseAddress!, frames: block.count, sampleRate: sr96)
+            }
+        }
+        XCTAssertTrue(rec.isRecording, "96 kHz 10s take must still be recording at 8.5s")
+        let wf = rec.liveRecordingWaveforms()
+        XCTAssertEqual(wf.raw.count, VoiceLabRecorder.liveBucketCount)
+        XCTAssertGreaterThan(wf.count, 800_000)
+        _ = rec.stopRecording()
+    }
 }

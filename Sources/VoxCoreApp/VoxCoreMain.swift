@@ -38,9 +38,18 @@ struct VoxCoreApplication: App {
                     }
                 }
         }
-        .windowStyle(.titleBar)
-        .defaultSize(width: 1160, height: 760)
+        .windowStyle(.hiddenTitleBar)
+        .defaultSize(width: 1320, height: 820)
+        .windowResizability(.contentMinSize)
         .commands {
+            CommandMenu("View") {
+                Button("Tone") { state.selectedWorkspaceTab = .tone }
+                    .keyboardShortcut("1", modifiers: .command)
+                Button("Chain") { state.selectedWorkspaceTab = .chain }
+                    .keyboardShortcut("2", modifiers: .command)
+                Button("Voice Lab") { state.selectedWorkspaceTab = .voiceLab }
+                    .keyboardShortcut("3", modifiers: .command)
+            }
             if !VoxCoreStorage.isDevBuild {
                 CommandGroup(after: .appInfo) {
                     Button("Check for Updates…") {

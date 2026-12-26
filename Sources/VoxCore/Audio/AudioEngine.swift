@@ -1096,9 +1096,10 @@ public final class VoxAudioEngine {
             }
         }
 
-        // Mix VoiceLab A/B playback into Monitor bus
+        // Mix VoiceLab A/B & live preset audition playback into Monitor bus (respecting Monitor master volume & mute)
         if bus == .monitor {
-            voiceLab.mixPlayback(left: mixL, right: mixR, frames: frames)
+            let monGain: Float = masterMuted ? 0.0 : masterVol
+            voiceLab.mixPlayback(left: mixL, right: mixR, frames: frames, gain: monGain)
         }
 
         // Soft clip master safety & measure bus meters

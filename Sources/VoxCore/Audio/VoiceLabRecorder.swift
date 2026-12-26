@@ -1,5 +1,65 @@
 import Foundation
 import Accelerate
+import CVoxDSP
+
+public struct WaveformBucket: Codable, Equatable, Sendable {
+    public var min: Float
+    public var max: Float
+    public var rms: Float
+
+    public init(min: Float = 0, max: Float = 0, rms: Float = 0) {
+        self.min = min
+        self.max = max
+        self.rms = rms
+    }
+}
+
+public enum VoiceLabWaveform {
+    public static func buildEnvelope(left: [Float], right: [Float], buckets: Int = 240) -> [WaveformBucket] {
+        let total = Swift.min(left.count, right.count)
+        guard total > 0, buckets > 0 else { return [] }
+        let n = Swift.min(buckets, total)
+        var result = [WaveformBucket](repeating: WaveformBucket(), count: n)
+        for i in 0..<n {
+            let start = (i * total) / n
+            let end = Swift.max(start + 1, ((i + 1) * total) / n)
+            var minV: Float = 0
+            var maxV: Float = 0
+            var sumSq: Float = 0
+            let count = end - start
+            for j in start..<end {
+                let s = 0.5 * (left[j] + right[j])
+                if s < minV { minV = s }
+                if s > maxV { maxV = s }
+                sumSq += s * s
+            }
+            let rms = sqrtf(sumSq / Float(Swift.max(1, count)))
+            result[i] = WaveformBucket(min: minV, max: maxV, rms: rms)
+        }
+        return result
+    }
+
+    public static func resampleLinear(_ src: [Float], fromRate: Double, toRate: Double) -> [Float] {
+        guard !src.isEmpty, fromRate > 1000, toRate > 1000, abs(fromRate - toRate) > 1.0 else {
+            return src
+        }
+        let ratio = fromRate / toRate
+        let outCount = Swift.max(1, Int((Double(src.count) / ratio).rounded()))
+        var out = [Float](repeating: 0, count: outCount)
+        let last = src.count - 1
+        for i in 0..<outCount {
+            let pos = Double(i) * ratio
+            let idx = Int(pos)
+            let frac = Float(pos - Double(idx))
+            if idx >= last {
+                out[i] = src[last]
+            } else {
+                out[i] = src[idx] * (1.0 - frac) + src[idx + 1] * frac
+            }
+        }
+        return out
+    }
+}
 
 public struct VoiceLabCapturedAudio {
     public let rawL: [Float]
@@ -11,6 +71,106 @@ public struct VoiceLabCapturedAudio {
 
     public var frameCount: Int { rawL.count }
     public var durationSeconds: Double { Double(rawL.count) / max(1.0, sampleRate) }
+}
+
+public struct VoiceLabAuditionResult {
+    public let procL: [Float]
+    public let procR: [Float]
+    public let waveform: [WaveformBucket]
+    public let metrics: VoiceLabChannelMetrics
+    public let anesApplied: Bool
+}
+
+public enum VoiceLabAuditionRenderer {
+    public static func renderAudition(
+        rawL: [Float],
+        rawR: [Float],
+        sampleRate: Double,
+        dsp: DSPSettingsModel,
+        buckets: Int = 240,
+        anesApplied: Bool = false
+    ) -> VoiceLabAuditionResult {
+        let total = Swift.min(rawL.count, rawR.count)
+        let sr = sampleRate > 8000 ? sampleRate : 48000.0
+        guard total > 0 else {
+            let emptyMetrics = VoiceLabAnalyzer.measure(left: [], right: [], sampleRate: sr)
+            return VoiceLabAuditionResult(procL: [], procR: [], waveform: [], metrics: emptyMetrics, anesApplied: anesApplied)
+        }
+
+        var procL = rawL
+        var procR = rawR
+        if let engine = vox_dsp_create(sr) {
+            defer { vox_dsp_destroy(engine) }
+            var cParams = dsp.toCParams()
+            vox_dsp_set_params(engine, &cParams)
+            let block = 512
+            var offset = 0
+            while offset < total {
+                let n = Swift.min(block, total - offset)
+                procL.withUnsafeMutableBufferPointer { lPtr in
+                    procR.withUnsafeMutableBufferPointer { rPtr in
+                        vox_dsp_process_stereo(
+                            engine,
+                            lPtr.baseAddress!.advanced(by: offset),
+                            rPtr.baseAddress!.advanced(by: offset),
+                            UInt32(n)
+                        )
+                    }
+                }
+                offset += n
+            }
+        }
+
+        let waveform = VoiceLabWaveform.buildEnvelope(left: procL, right: procR, buckets: buckets)
+        let metrics = VoiceLabAnalyzer.measure(left: procL, right: procR, sampleRate: sr)
+        return VoiceLabAuditionResult(
+            procL: procL,
+            procR: procR,
+            waveform: waveform,
+            metrics: metrics,
+            anesApplied: anesApplied
+        )
+    }
+
+    /// Runs an isolated offline pass through Apple's AUSoundIsolation if available.
+    public static func renderVoiceIsolationPass(
+        rawL: [Float],
+        rawR: [Float],
+        sampleRate: Double,
+        strength: Float
+    ) async -> (left: [Float], right: [Float])? {
+        let total = Swift.min(rawL.count, rawR.count)
+        guard total > 0 else { return nil }
+        let sr = sampleRate > 8000 ? sampleRate : 48000.0
+        let iso = HostedPluginInstance(
+            slotID: "audition-ane",
+            info: PluginScanner.appleSoundIsolationPlugin(),
+            bypassed: false
+        )
+        let ok = await iso.load(sampleRate: sr, maxFrames: 1024)
+        guard ok else { return nil }
+        defer { iso.unload() }
+        iso.setFirstParameterNormalized(max(0.0, min(1.0, strength)))
+
+        var outL = rawL
+        var outR = rawR
+        let block = 512
+        var offset = 0
+        while offset < total {
+            let n = Swift.min(block, total - offset)
+            outL.withUnsafeMutableBufferPointer { lPtr in
+                outR.withUnsafeMutableBufferPointer { rPtr in
+                    iso.processStereo(
+                        left: lPtr.baseAddress!.advanced(by: offset),
+                        right: rPtr.baseAddress!.advanced(by: offset),
+                        frames: UInt32(n)
+                    )
+                }
+            }
+            offset += n
+        }
+        return (outL, outR)
+    }
 }
 
 /// Pure, testable acoustic analyzer computing Peak, True Peak (4x oversampled dBTP),
@@ -29,13 +189,13 @@ public enum VoiceLabAnalyzer {
 
         let verdict: String
         if rStats.peakDb > -2.0 {
-            verdict = "Input clipping — dial Scarlett Gain 1 down slightly (aim for -12 to -6 dBFS peaks)."
+            verdict = "Input clipping — lower Scarlett Gain 1 (target -12 to -6 dBFS)."
         } else if rStats.peakDb < -26.0 {
-            verdict = String(format: "Signal quiet (peak %.1f dBFS) — turn Scarlett Gain 1 up, or wire your dbx 286s → Rear Input 3.", rStats.peakDb)
+            verdict = String(format: "Quiet input (%.1f dBFS) — raise Scarlett Gain 1 or add dbx 286s.", rStats.peakDb)
         } else if rStats.snrDb >= 38.0 {
-            verdict = String(format: "Clean straight-in SM7B! SNR %.0f dB → %.0f dB post-DSP (no dbx needed unless you want analog color).", rStats.snrDb, pStats.snrDb)
+            verdict = String(format: "Clean SM7B chain · SNR %.0f dB → %.0f dB post-DSP.", rStats.snrDb, pStats.snrDb)
         } else {
-            verdict = String(format: "Moderate floor (SNR %.0f dB) — VoxCore HPF+Gate cleaned it to %.0f dB; dbx 286s → Rear Input 3 will boost raw headroom further.", rStats.snrDb, pStats.snrDb)
+            verdict = String(format: "Moderate floor · SNR %.0f dB → %.0f dB post-DSP.", rStats.snrDb, pStats.snrDb)
         }
 
         return VoiceLabMetricsSnapshot(raw: rStats, processed: pStats, hardwareVerdict: verdict)
@@ -53,7 +213,6 @@ public enum VoiceLabAnalyzer {
         let sr = sampleRate > 8000 ? sampleRate : 48000.0
         func toDb(_ v: Float) -> Float { v > 1e-7 ? 20.0 * log10f(v) : -120.0 }
 
-        // Remove DC offset per channel
         var meanL: Float = 0, meanR: Float = 0
         vDSP_meanv(left, 1, &meanL, vDSP_Length(n))
         vDSP_meanv(right, 1, &meanR, vDSP_Length(n))
@@ -63,7 +222,6 @@ public enum VoiceLabAnalyzer {
         vDSP_vsadd(left, 1, &negL, &acL, 1, vDSP_Length(n))
         vDSP_vsadd(right, 1, &negR, &acR, 1, vDSP_Length(n))
 
-        // Sample peak & RMS across L/R
         var peakL: Float = 0, peakR: Float = 0
         vDSP_maxmgv(acL, 1, &peakL, vDSP_Length(n))
         vDSP_maxmgv(acR, 1, &peakR, vDSP_Length(n))
@@ -74,13 +232,9 @@ public enum VoiceLabAnalyzer {
         vDSP_rmsqv(acR, 1, &rmsR, vDSP_Length(n))
         let rmsLin = sqrtf(0.5 * (rmsL * rmsL + rmsR * rmsR))
 
-        // 4x oversampled True Peak (Catmull-Rom cubic interpolation across L and R)
         let truePeakLin = max(peakLin, max(estimateTruePeak(acL), estimateTruePeak(acR)))
-
-        // ITU-R BS.1770-4 K-weighted Integrated & max Momentary LUFS
         let (intLufs, maxMomLufs) = computeBS1770LUFS(left: acL, right: acR, sampleRate: sr)
 
-        // Mono sum for 100ms noise floor / SNR + sub-70 Hz rumble FFT
         var mono = [Float](repeating: 0, count: n)
         var half: Float = 0.5
         vDSP_vadd(acL, 1, acR, 1, &mono, 1, vDSP_Length(n))
@@ -122,7 +276,6 @@ public enum VoiceLabAnalyzer {
         for i in 1..<(x.count - 2) {
             let p0 = x[i - 1], p1 = x[i], p2 = x[i + 1], p3 = x[i + 2]
             maxVal = max(maxVal, abs(p1))
-            // Evaluate at t = 0.25, 0.5, 0.75 (4x oversampling)
             for t in [Float(0.25), Float(0.5), Float(0.75)] {
                 let t2 = t * t
                 let t3 = t2 * t
@@ -193,11 +346,9 @@ public enum VoiceLabAnalyzer {
         for i in 0..<n {
             let yl = hL.process(sL.process(Double(left[i])))
             let yr = hR.process(sR.process(Double(right[i])))
-            // Stereo BS.1770 weighting: 1.0*L^2 + 1.0*R^2
             power[i] = yl * yl + yr * yr
         }
 
-        // Prefix sums for fast O(N) 400ms block power with 100ms hop
         var prefix = [Double](repeating: 0, count: n + 1)
         for i in 0..<n { prefix[i + 1] = prefix[i] + power[i] }
 
@@ -226,7 +377,6 @@ public enum VoiceLabAnalyzer {
             start += hopLen
         }
 
-        // BS.1770-4 double-gating: -70 LUFS absolute gate, then -10 LU relative gate
         let absThreshold = pow(10.0, (-70.0 + 0.691) / 10.0)
         let absGated = blockPowers.filter { $0 > absThreshold }
         guard !absGated.isEmpty else { return (-70.0, maxMomentary) }
@@ -274,18 +424,21 @@ public enum VoiceLabAnalyzer {
 }
 
 /// Captures synchronized stereo Raw (pre-DSP) and Processed (post-DSP/FX) audio
-/// and drives sample-accurate live A/B (and Take A vs Take B) playback on the Monitor bus.
+/// with zero-alloc live waveforms, sample-accurate A/B switching, looping/scrubbing,
+/// and a dedicated real-time `CVoxDSP` live preset re-audition engine.
 public final class VoiceLabRecorder {
     public enum PlaybackSlot: String, CaseIterable, Identifiable {
         case takeARaw
         case takeAProcessed
         case takeBRaw
         case takeBProcessed
+        case takeAAudition
 
         public var id: String { rawValue }
     }
 
-    private let maxSamples: Int = 48000 * 15 // up to 15 seconds @ 48 kHz
+    public static let liveBucketCount = 240
+    private let maxSamples: Int = 96000 * 15 // up to 15s @ 96 kHz
     private let lock = NSLock()
 
     // Active recording buffers
@@ -295,18 +448,32 @@ public final class VoiceLabRecorder {
     private var recRawR: [Float] = []
     private var recProcL: [Float] = []
     private var recProcR: [Float] = []
+    private var liveRawBuckets: [WaveformBucket] = Array(repeating: WaveformBucket(), count: VoiceLabRecorder.liveBucketCount)
+    private var liveProcBuckets: [WaveformBucket] = Array(repeating: WaveformBucket(), count: VoiceLabRecorder.liveBucketCount)
     private var recording: Bool = false
 
     // Loaded playback buffers (Take A and optional Take B)
     private var takeARawL: [Float] = [], takeARawR: [Float] = []
     private var takeAProcL: [Float] = [], takeAProcR: [Float] = []
+    private var takeAAnneRawL: [Float]? = nil, takeAAnneRawR: [Float]? = nil
     private var takeBRawL: [Float] = [], takeBRawR: [Float] = []
     private var takeBProcL: [Float] = [], takeBProcR: [Float] = []
+    private var playbackSampleRate: Double = 48000
 
-    // Playback state
+    // Independent live audition DSP engine + pre-allocated scratch buffers (RT safe)
+    private var auditionDsp: OpaquePointer? = nil
+    private var auditionTmpL: [Float] = [Float](repeating: 0, count: 4096)
+    private var auditionTmpR: [Float] = [Float](repeating: 0, count: 4096)
+    private var crossfadeSamplesRemaining: Int = 0
+    private var crossfadeTotalSamples: Int = 960 // 20 ms @ 48 kHz
+
+    // Playback transport state
     private var playing: Bool = false
     private var activeSlot: PlaybackSlot = .takeAProcessed
     private var playCursor: Int = 0
+    private var loopOn: Bool = false
+    private var loopStartFrac: Double = 0.0
+    private var loopEndFrac: Double = 1.0
 
     public var isRecording: Bool { lock.withLock { recording } }
     public var isPlaying: Bool { lock.withLock { playing } }
@@ -314,10 +481,21 @@ public final class VoiceLabRecorder {
     public var hasTakeA: Bool { lock.withLock { !takeARawL.isEmpty && !takeAProcL.isEmpty } }
     public var hasTakeB: Bool { lock.withLock { !takeBRawL.isEmpty && !takeBProcL.isEmpty } }
 
+    public var loopEnabled: Bool {
+        get { lock.withLock { loopOn } }
+        set { lock.withLock { loopOn = newValue } }
+    }
+
     public var recordProgress: Double {
         lock.withLock {
             guard targetFrames > 0 else { return 0 }
             return min(1.0, Double(recRawL.count) / Double(targetFrames))
+        }
+    }
+
+    public var recordElapsedSeconds: Double {
+        lock.withLock {
+            Double(recRawL.count) / max(1.0, captureSampleRate)
         }
     }
 
@@ -330,6 +508,90 @@ public final class VoiceLabRecorder {
     }
 
     public init() {}
+
+    deinit {
+        if let dsp = auditionDsp {
+            vox_dsp_destroy(dsp)
+            auditionDsp = nil
+        }
+    }
+
+    public func prepareAuditionEngine(sampleRate: Double, dsp: DSPSettingsModel) {
+        let sr = sampleRate > 8000 ? sampleRate : 48000.0
+        var cParams = dsp.toCParams()
+        lock.withLock {
+            playbackSampleRate = sr
+            crossfadeTotalSamples = max(64, Int((sr * 0.020).rounded()))
+            if let existing = auditionDsp {
+                vox_dsp_reset(existing, sr)
+            } else {
+                auditionDsp = vox_dsp_create(sr)
+            }
+            if let active = auditionDsp {
+                vox_dsp_set_params(active, &cParams)
+            }
+        }
+    }
+
+    public func updateAuditionDSP(_ dsp: DSPSettingsModel, crossfade: Bool = false) {
+        var cParams = dsp.toCParams()
+        lock.withLock {
+            if auditionDsp == nil {
+                auditionDsp = vox_dsp_create(playbackSampleRate)
+            }
+            if let active = auditionDsp {
+                vox_dsp_set_params(active, &cParams)
+            }
+            if crossfade {
+                crossfadeSamplesRemaining = crossfadeTotalSamples
+            }
+        }
+    }
+
+    public func setAuditionIsolatedRaw(left: [Float]?, right: [Float]?) {
+        lock.withLock {
+            if let l = left, let r = right, l.count == r.count, !l.isEmpty {
+                takeAAnneRawL = l
+                takeAAnneRawR = r
+            } else {
+                takeAAnneRawL = nil
+                takeAAnneRawR = nil
+            }
+        }
+    }
+
+    public func auditionLiveMeters() -> (peakDb: Float, lufs: Float) {
+        lock.withLock {
+            guard let dsp = auditionDsp else { return (-96, -70) }
+            var snap = VoxMeterSnapshot()
+            vox_dsp_read_meters(dsp, &snap)
+            return (max(snap.output_peak_l_db, snap.output_peak_r_db), snap.momentary_lufs)
+        }
+    }
+
+    public func setLoopRange(start: Double, end: Double) {
+        let s = max(0.0, min(0.99, start))
+        let e = max(s + 0.01, min(1.0, end))
+        lock.withLock {
+            loopStartFrac = s
+            loopEndFrac = e
+        }
+    }
+
+    public func seek(toFraction fraction: Double) {
+        let clamped = max(0.0, min(0.9999, fraction))
+        lock.withLock {
+            let (l, _) = activeBuffersLocked()
+            guard !l.isEmpty else { playCursor = 0; return }
+            playCursor = min(l.count - 1, Int((clamped * Double(l.count)).rounded()))
+        }
+    }
+
+    public func liveRecordingWaveforms() -> (raw: [WaveformBucket], proc: [WaveformBucket], count: Int) {
+        lock.withLock {
+            (liveRawBuckets, liveProcBuckets, recRawL.count)
+        }
+    }
 
     public func startRecording(durationSeconds: Double = 5.0, sampleRate: Double = 48000) {
         let sr = sampleRate > 8000 ? sampleRate : 48000
@@ -346,6 +608,10 @@ public final class VoiceLabRecorder {
             recRawR.reserveCapacity(target)
             recProcL.reserveCapacity(target)
             recProcR.reserveCapacity(target)
+            for i in 0..<Self.liveBucketCount {
+                liveRawBuckets[i] = WaveformBucket()
+                liveProcBuckets[i] = WaveformBucket()
+            }
             playing = false
             recording = true
         }
@@ -363,7 +629,7 @@ public final class VoiceLabRecorder {
         return VoiceLabCapturedAudio(rawL: rL, rawR: rR, procL: pL, procR: pR, sampleRate: sr, metrics: metrics)
     }
 
-    /// Called from hardware input thread — lock.try() guarantees zero blocking on RT audio.
+    /// Called from hardware input thread — `lock.try()` guarantees zero blocking and zero allocs.
     public func ingestAudio(
         rawL: UnsafePointer<Float>,
         rawR: UnsafePointer<Float>,
@@ -378,29 +644,68 @@ public final class VoiceLabRecorder {
         if recRawL.isEmpty && sampleRate > 8000 {
             captureSampleRate = sampleRate
         }
-        let remain = targetFrames - recRawL.count
+        let startCount = recRawL.count
+        let remain = targetFrames - startCount
         let n = min(frames, remain)
         if n > 0 {
             recRawL.append(contentsOf: UnsafeBufferPointer(start: rawL, count: n))
             recRawR.append(contentsOf: UnsafeBufferPointer(start: rawR, count: n))
             recProcL.append(contentsOf: UnsafeBufferPointer(start: procL, count: n))
             recProcR.append(contentsOf: UnsafeBufferPointer(start: procR, count: n))
+
+            let buckets = Self.liveBucketCount
+            let total = max(1, targetFrames)
+            for i in 0..<n {
+                let bIdx = min(buckets - 1, ((startCount + i) * buckets) / total)
+                let rs = 0.5 * (rawL[i] + rawR[i])
+                if rs < liveRawBuckets[bIdx].min { liveRawBuckets[bIdx].min = rs }
+                if rs > liveRawBuckets[bIdx].max { liveRawBuckets[bIdx].max = rs }
+                let ra = abs(rs)
+                if ra > liveRawBuckets[bIdx].rms { liveRawBuckets[bIdx].rms = ra * 0.7 }
+
+                let ps = 0.5 * (procL[i] + procR[i])
+                if ps < liveProcBuckets[bIdx].min { liveProcBuckets[bIdx].min = ps }
+                if ps > liveProcBuckets[bIdx].max { liveProcBuckets[bIdx].max = ps }
+                let pa = abs(ps)
+                if pa > liveProcBuckets[bIdx].rms { liveProcBuckets[bIdx].rms = pa * 0.7 }
+            }
         }
         if recRawL.count >= targetFrames {
             recording = false
         }
     }
 
-    public func loadPlaybackTakeA(rawL: [Float], rawR: [Float], procL: [Float], procR: [Float]) {
+    public func loadPlaybackTakeA(
+        rawL: [Float],
+        rawR: [Float],
+        procL: [Float],
+        procR: [Float],
+        sourceSampleRate: Double? = nil,
+        playbackSampleRate targetRate: Double? = nil
+    ) {
+        let outRL: [Float]
+        let outRR: [Float]
+        let outPL: [Float]
+        let outPR: [Float]
+        if let srcSR = sourceSampleRate, let dstSR = targetRate, abs(srcSR - dstSR) > 1.0 {
+            outRL = VoiceLabWaveform.resampleLinear(rawL, fromRate: srcSR, toRate: dstSR)
+            outRR = VoiceLabWaveform.resampleLinear(rawR, fromRate: srcSR, toRate: dstSR)
+            outPL = VoiceLabWaveform.resampleLinear(procL, fromRate: srcSR, toRate: dstSR)
+            outPR = VoiceLabWaveform.resampleLinear(procR, fromRate: srcSR, toRate: dstSR)
+        } else {
+            outRL = rawL; outRR = rawR; outPL = procL; outPR = procR
+        }
+
         lock.withLock {
-            takeARawL = rawL
-            takeARawR = rawR
-            takeAProcL = procL
-            takeAProcR = procR
-            if activeSlot == .takeARaw || activeSlot == .takeAProcessed {
-                let len = min(rawL.count, procL.count)
-                if playCursor >= len { playCursor = 0 }
-            }
+            if let dstSR = targetRate, dstSR > 8000 { playbackSampleRate = dstSR }
+            takeARawL = outRL
+            takeARawR = outRR
+            takeAProcL = outPL
+            takeAProcR = outPR
+            takeAAnneRawL = nil
+            takeAAnneRawR = nil
+            let len = min(outRL.count, outPL.count)
+            if playCursor >= len { playCursor = 0 }
         }
     }
 
@@ -439,12 +744,18 @@ public final class VoiceLabRecorder {
                 playing = false
                 return
             }
-            playCursor = 0
+            if slot == .takeAAudition && auditionDsp == nil {
+                auditionDsp = vox_dsp_create(playbackSampleRate)
+            }
+            let loopStartIdx = min(max(0, l.count - 1), Int(Double(l.count) * loopStartFrac))
+            if playCursor < loopStartIdx || playCursor >= l.count {
+                playCursor = loopStartIdx
+            }
             playing = true
         }
     }
 
-    /// Flips seamlessly between Raw/Processed or Take A/Take B at the exact current sample cursor.
+    /// Flips seamlessly between Raw / Processed / Audition / Take B at the exact sample cursor.
     public func switchPlaybackSlot(_ slot: PlaybackSlot) {
         lock.withLock {
             activeSlot = slot
@@ -452,6 +763,9 @@ public final class VoiceLabRecorder {
             guard !l.isEmpty else {
                 playing = false
                 return
+            }
+            if slot == .takeAAudition {
+                crossfadeSamplesRemaining = crossfadeTotalSamples
             }
             if playCursor >= l.count {
                 playCursor = max(0, l.count - 1)
@@ -466,37 +780,107 @@ public final class VoiceLabRecorder {
         }
     }
 
-    /// Mixes stereo A/B playback cleanly into Monitor bus without blocking or allocating.
-    public func mixPlayback(left: UnsafeMutablePointer<Float>, right: UnsafeMutablePointer<Float>, frames: Int) {
+    /// Mixes stereo A/B or live `CVoxDSP` Audition playback into the Monitor bus with zero allocs.
+    public func mixPlayback(
+        left: UnsafeMutablePointer<Float>,
+        right: UnsafeMutablePointer<Float>,
+        frames: Int,
+        gain: Float = 1.0
+    ) {
         guard lock.try() else { return }
         defer { lock.unlock() }
-        guard playing else { return }
+        guard playing, frames > 0 else { return }
+
         let (srcL, srcR) = activeBuffersLocked()
         let total = min(srcL.count, srcR.count)
-        let avail = total - playCursor
-        if avail <= 0 {
+        guard total > 0 else {
             playing = false
             playCursor = 0
             return
         }
-        let n = min(frames, avail)
-        for i in 0..<n {
-            left[i] += srcL[playCursor + i]
-            right[i] += srcR[playCursor + i]
+
+        let startBound = max(0, min(total - 1, Int(Double(total) * loopStartFrac)))
+        let endBound = max(startBound + 1, min(total, Int(Double(total) * loopEndFrac)))
+        if playCursor < startBound || playCursor >= endBound {
+            playCursor = startBound
         }
-        playCursor += n
-        if playCursor >= total {
-            playing = false
-            playCursor = 0
+
+        let isAudition = (activeSlot == .takeAAudition)
+        var outOffset = 0
+        while outOffset < frames {
+            let chunkMax = min(frames - outOffset, auditionTmpL.count)
+            let avail = endBound - playCursor
+            if avail <= 0 {
+                if loopOn {
+                    playCursor = startBound
+                    continue
+                } else {
+                    playing = false
+                    playCursor = 0
+                    break
+                }
+            }
+            let n = min(chunkMax, avail)
+
+            if isAudition, let dsp = auditionDsp {
+                for i in 0..<n {
+                    auditionTmpL[i] = srcL[playCursor + i]
+                    auditionTmpR[i] = srcR[playCursor + i]
+                }
+                auditionTmpL.withUnsafeMutableBufferPointer { lPtr in
+                    auditionTmpR.withUnsafeMutableBufferPointer { rPtr in
+                        vox_dsp_process_stereo(dsp, lPtr.baseAddress!, rPtr.baseAddress!, UInt32(n))
+                    }
+                }
+                if gain > 0.0001 {
+                    for i in 0..<n {
+                        var xf: Float = 1.0
+                        if crossfadeSamplesRemaining > 0 {
+                            let done = crossfadeTotalSamples - crossfadeSamplesRemaining
+                            xf = min(1.0, Float(done) / Float(max(1, crossfadeTotalSamples)))
+                            crossfadeSamplesRemaining -= 1
+                        }
+                        let g = gain * xf
+                        left[outOffset + i] += auditionTmpL[i] * g
+                        right[outOffset + i] += auditionTmpR[i] * g
+                    }
+                }
+            } else if gain > 0.0001 {
+                for i in 0..<n {
+                    left[outOffset + i] += srcL[playCursor + i] * gain
+                    right[outOffset + i] += srcR[playCursor + i] * gain
+                }
+            }
+
+            playCursor += n
+            outOffset += n
+            if playCursor >= endBound {
+                if loopOn {
+                    playCursor = startBound
+                } else {
+                    playing = false
+                    playCursor = 0
+                    break
+                }
+            }
         }
     }
 
     private func activeBuffersLocked() -> ([Float], [Float]) {
         switch activeSlot {
-        case .takeARaw:       return (takeARawL, takeARawR)
-        case .takeAProcessed: return (takeAProcL, takeAProcR)
-        case .takeBRaw:       return (takeBRawL, takeBRawR)
-        case .takeBProcessed: return (takeBProcL, takeBProcR)
+        case .takeARaw:
+            return (takeARawL, takeARawR)
+        case .takeAProcessed:
+            return (takeAProcL, takeAProcR)
+        case .takeAAudition:
+            if let aL = takeAAnneRawL, let aR = takeAAnneRawR {
+                return (aL, aR)
+            }
+            return (takeARawL, takeARawR)
+        case .takeBRaw:
+            return (takeBRawL, takeBRawR)
+        case .takeBProcessed:
+            return (takeBProcL, takeBProcR)
         }
     }
 }

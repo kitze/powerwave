@@ -68,10 +68,10 @@ final class MCPServerTests: XCTestCase {
         let unk = try await rpc(["jsonrpc": "2.0", "id": 3, "method": "bogus/method"])
         XCTAssertEqual((unk?["error"] as? [String: Any])?["code"] as? Int, -32601)
 
-        // tools/list returns >= 40 complete schemas
+        // tools/list returns >= 45 complete schemas
         let listResp = try await rpc(["jsonrpc": "2.0", "id": 4, "method": "tools/list"])
         let tools = try XCTUnwrap((listResp?["result"] as? [String: Any])?["tools"] as? [[String: Any]])
-        XCTAssertGreaterThanOrEqual(tools.count, 40)
+        XCTAssertGreaterThanOrEqual(tools.count, 45)
         for t in tools {
             XCTAssertNotNil(t["name"] as? String)
             XCTAssertNotNil(t["description"] as? String)
@@ -429,5 +429,69 @@ final class MCPServerTests: XCTestCase {
         let stateJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: stateData) as? [String: Any])
         XCTAssertEqual(stateJSON["mcpAuthRequired"] as? Bool, true)
         XCTAssertEqual(stateJSON["mcpTokenPath"] as? String, tokenPath)
+    }
+
+    func testVoiceLabWaveformAndAuditionMCPTools() async throws {
+        let frames = 24000
+        let rawL = (0..<frames).map { i -> Float in
+            let t = Float(i) / 48000.0
+            return sinf(2 * .pi * 45 * t) * 0.35 + sinf(2 * .pi * 880 * t) * 0.2
+        }
+        let metrics = VoiceLabAnalyzer.analyze(rawL: rawL, rawR: rawL, procL: rawL, procR: rawL, sampleRate: 48000)
+        let audio = VoiceLabCapturedAudio(rawL: rawL, rawR: rawL, procL: rawL, procR: rawL, sampleRate: 48000, metrics: metrics)
+        let hw = VoiceLabHardwareSnapshot(
+            channelId: "mic-1", channelName: "SM7B Mic",
+            inputDeviceUID: "u", inputDeviceName: "Scarlett", inputMode: "Mono Ch 1",
+            inputGainDb: 0, monitorOutputUID: "m", monitorOutputName: "Nova",
+            routing: VoiceLabRoutingSnapshot(
+                monitorVolume: 1, streamVolume: 1, micFXVolume: 1,
+                mutedMonitor: false, mutedStream: false, mutedMicFX: false, driverLoaded: true
+            )
+        )
+        let dspSnap = VoiceLabDSPSnapshot(
+            activePresetName: "Raw Bypass", bypassAll: true,
+            voiceIsolationEnabled: false, voiceIsolationStrength: 0.65,
+            settings: DSPSettingsModel()
+        )
+        let take = try state.voiceLabStore.saveTake(audio: audio, hardware: hw, dsp: dspSnap, plugins: [], bufferFrames: 64, label: "MCP Audition Take")
+        state.voiceLabTakes = [take]
+        state.selectVoiceLabTake(take)
+
+        let origMonVol = state.channels[0].monitorVolume
+        let origTap = state.channels[0].monitorTapMode
+
+        let (wf, e1) = try await callTool("voice_lab_get_waveform", args: ["id": take.id, "buckets": 64])
+        XCTAssertFalse(e1)
+        XCTAssertEqual(wf["buckets"] as? Int, 64)
+        XCTAssertEqual((wf["raw"] as? [[String: Any]])?.count, 64)
+        XCTAssertEqual((wf["audition"] as? [[String: Any]])?.count, 64)
+
+        let (aud, e2) = try await callTool("voice_lab_audition_preset", args: [
+            "takeId": take.id,
+            "preset": "SM7B Crisp Podcast",
+            "dsp": ["inputGainDb": 3.5],
+            "autoplay": true,
+            "loop": true
+        ])
+        XCTAssertFalse(e2)
+        XCTAssertEqual(aud["presetName"] as? String, "SM7B Crisp Podcast")
+        XCTAssertEqual(aud["playing"] as? Bool, true)
+        XCTAssertEqual(aud["loop"] as? Bool, true)
+
+        let (pb, e3) = try await callTool("voice_lab_playback", args: ["action": "switch", "slot": "takeAAudition", "seekFraction": 0.4, "loop": true])
+        XCTAssertFalse(e3)
+        XCTAssertEqual(pb["slot"] as? String, "takeAAudition")
+
+        let (app, e4) = try await callTool("voice_lab_apply_audition", args: ["channelId": "mic-1"])
+        XCTAssertFalse(e4)
+        XCTAssertEqual(app["appliedPreset"] as? String, "SM7B Crisp Podcast")
+        XCTAssertEqual(app["canUndo"] as? Bool, true)
+        XCTAssertEqual(state.channels[0].monitorVolume, origMonVol, accuracy: 1e-4)
+        XCTAssertEqual(state.channels[0].monitorTapMode, origTap)
+
+        let (undone, e5) = try await callTool("voice_lab_apply_audition", args: ["undo": true])
+        XCTAssertFalse(e5)
+        XCTAssertEqual(undone["undone"] as? Bool, true)
+        state.engine.voiceLab.stopPlayback()
     }
 }

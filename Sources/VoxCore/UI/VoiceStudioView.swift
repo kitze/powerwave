@@ -1,148 +1,149 @@
 import SwiftUI
 
-// Leaf meter observers — isolate 24fps telemetry updates so Sliders/Menus/Forms NEVER re-render!
+// Leaf meter observers — isolate 24fps telemetry updates so knobs, sliders & menus never re-render
 private struct LiveLevelHeader: View {
     @ObservedObject var meters: MeterBus
     let channelID: String
 
     var body: some View {
         let m = meters.channelMeters[channelID] ?? MeterData()
-        HStack(spacing: 8) {
-            Text(m.inputPeakL <= -90 ? "IN --" : String(format: "IN %.1f dB", m.inputPeakL))
-                .font(Theme.mono10).foregroundColor(Theme.text1)
-                .frame(width: 78, alignment: .trailing)
-            Text(m.outputPeakL <= -90 ? "OUT --" : String(format: "OUT %.1f dB", m.outputPeakL))
+        HStack(spacing: 10) {
+            Text(m.inputPeakL <= -90 ? "IN --" : String(format: "IN %.1f", m.inputPeakL))
+                .font(Theme.mono10).foregroundColor(Theme.text2)
+                .frame(width: 58, alignment: .trailing)
+            Text(m.outputPeakL <= -90 ? "OUT --" : String(format: "OUT %.1f", m.outputPeakL))
                 .font(Theme.mono10).foregroundColor(m.clipped ? Theme.coral : Theme.emerald)
-                .frame(width: 84, alignment: .trailing)
+                .frame(width: 66, alignment: .trailing)
             Text(m.lufs <= -69 ? "-- LUFS" : String(format: "%.1f LUFS", m.lufs))
                 .font(Theme.mono10).foregroundColor(Theme.cyan)
-                .frame(width: 72, alignment: .trailing)
+                .frame(width: 68, alignment: .trailing)
         }
         .monospacedDigit()
     }
 }
 
-private struct LiveGateGRView: View {
+private struct StageGRBadge: View {
     @ObservedObject var meters: MeterBus
     let channelID: String
-
-    var body: some View {
-        let gr = (meters.channelMeters[channelID] ?? MeterData()).gateGR
-        GainReductionBar(label: "GATE GR", grDb: gr, maxDb: 36, color: Theme.emerald)
-    }
-}
-
-private struct LiveDeEsserGRView: View {
-    @ObservedObject var meters: MeterBus
-    let channelID: String
-
-    var body: some View {
-        let gr = (meters.channelMeters[channelID] ?? MeterData()).deesserGR
-        GainReductionBar(label: "DE-ESS GR", grDb: gr, maxDb: 12, color: Theme.violet)
-    }
-}
-
-private struct LiveCompLimGRView: View {
-    @ObservedObject var meters: MeterBus
-    let channelID: String
+    let stage: ChainStage
 
     var body: some View {
         let m = meters.channelMeters[channelID] ?? MeterData()
-        HStack(spacing: 8) {
-            GainReductionBar(label: "COMP GR", grDb: m.compGR, maxDb: 18, color: Theme.amber)
-            GainReductionBar(label: "CLIPGUARD", grDb: m.limiterGR, maxDb: 12, color: Theme.coral)
-        }
+        let (gr, maxDb, color): (Float, Float, Color) = {
+            switch stage {
+            case .gate: return (m.gateGR, 36, Theme.emerald)
+            case .deEsser: return (m.deesserGR, 12, Theme.violet)
+            case .compressor: return (m.compGR, 18, Theme.amber)
+            case .limiter: return (m.limiterGR, 12, Theme.coral)
+            default: return (0, 12, Theme.cyan)
+            }
+        }()
+        GainReductionBar(label: "", grDb: gr, maxDb: maxDb, color: color)
+            .frame(width: 112)
     }
 }
 
-/// Right-side broadcast voice & DSP workstation for the selected channel
+private enum ChainStage: String, CaseIterable, Identifiable {
+    case isolation = "Voice Isolation"
+    case inputHPF = "Input & HPF"
+    case gate = "Noise Gate"
+    case eq = "4-Band EQ"
+    case deEsser = "De-Esser"
+    case compressor = "Compressor"
+    case limiter = "ClipGuard Limiter"
+    case plugins = "AU / VST3 Plugins"
+
+    var id: String { rawValue }
+}
+
+/// GarageBand-inspired Tone (Smart Controls + EQ) & Chain (Ordered Signal Path) Workspace
 public struct VoiceStudioView: View {
     @ObservedObject var state: AppState
     @Binding var channel: ChannelModel
+    let mode: WorkspaceTab
     let onOpenPluginBrowser: () -> Void
 
-    public var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 9) {
-                topBar
+    @State private var expandedStage: ChainStage? = .compressor
+    @State private var showSavePresetPopover: Bool = false
+    @State private var newPresetName: String = ""
 
-                if let err = state.channelErrors[channel.id] {
-                    HStack(spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 11))
-                            .foregroundColor(Theme.amber)
-                        Text(err)
-                            .font(Theme.mono10)
-                            .foregroundColor(Theme.amber)
-                            .lineLimit(2)
-                        Spacer()
-                        Button("Reconnect") {
-                            state.refreshDevicesAndReconnect()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Theme.amber.opacity(0.12))
-                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Theme.amber.opacity(0.5), lineWidth: 1))
-                    .cornerRadius(6)
-                }
-
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text("SPECTRUM & 4-BAND EQ")
-                            .font(.system(size: 10, weight: .bold, design: .monospaced))
-                            .foregroundColor(Theme.text2)
-                        Spacer()
-                        LiveLevelHeader(meters: state.meters, channelID: channel.id)
-                    }
-                    SpectrumEQView(
-                        dsp: $channel.dsp,
-                        meters: state.meters,
-                        channelID: channel.id,
-                        onCommit: { state.channelDidMutate(channel) }
-                    )
-                }
-
-                neuralAndPresetStrip
-
-                if channel.kind.isHardware {
-                    selfMonitoringCard
-                }
-
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
-                    inputAndHPFCard
-                    noiseGateCard
-                    deEsserCard
-                    compressorAndLimiterCard
-                }
-
-                fxPluginRackCard
-
-                if channel.kind.isHardware {
-                    VoiceLabHistoryView(state: state, channel: channel)
-                }
-            }
-            .padding(12)
-        }
-        .background(Theme.bg1)
+    public init(
+        state: AppState,
+        channel: Binding<ChannelModel>,
+        mode: WorkspaceTab,
+        onOpenPluginBrowser: @escaping () -> Void
+    ) {
+        self._state = ObservedObject(wrappedValue: state)
+        self._channel = channel
+        self.mode = mode
+        self.onOpenPluginBrowser = onOpenPluginBrowser
     }
 
-    private var topBar: some View {
-        HStack(spacing: 8) {
+    public var body: some View {
+        Group {
+            if mode == .chain {
+                chainWorkspace
+            } else {
+                toneWorkspace
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(Theme.windowBg)
+    }
+
+    // MARK: - Tone Workspace (Fits cleanly without scrolling at 1080 x 700)
+
+    private var toneWorkspace: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            channelHeaderBar
+
+            if let err = state.channelErrors[channel.id] {
+                errorBanner(err)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Spectrum & EQ")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(Theme.text1)
+                    Spacer()
+                    LiveLevelHeader(meters: state.meters, channelID: channel.id)
+                }
+                SpectrumEQView(
+                    dsp: $channel.dsp,
+                    meters: state.meters,
+                    channelID: channel.id,
+                    sampleRate: state.sampleRate,
+                    height: 224,
+                    onCommit: { state.channelDidMutate(channel) }
+                )
+            }
+
+            smartControlsPanel
+
+            if channel.kind.isHardware {
+                voiceIsolationRow
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(20)
+    }
+
+    private var channelHeaderBar: some View {
+        HStack(spacing: 10) {
             Image(systemName: channel.sfSymbol)
-                .font(.system(size: 14, weight: .semibold))
+                .font(.system(size: 16, weight: .semibold))
                 .foregroundColor(Color(hexString: channel.accentHex))
             Text(channel.name)
-                .font(.system(size: 15, weight: .bold))
+                .font(.system(size: 18, weight: .semibold))
                 .foregroundColor(Theme.text0)
 
-            if case .hardwareInput(let uid, let mode) = channel.kind {
+            if case .hardwareInput(let uid, let inputMode) = channel.kind {
                 Picker("", selection: Binding(
                     get: { uid },
                     set: { newUID in
-                        channel.kind = .hardwareInput(deviceUID: newUID, inputMode: mode)
+                        channel.kind = .hardwareInput(deviceUID: newUID, inputMode: inputMode)
                         state.channelDidMutate(channel)
                     }
                 )) {
@@ -151,338 +152,522 @@ public struct VoiceStudioView: View {
                     }
                 }
                 .labelsHidden()
-                .frame(maxWidth: 165)
+                .frame(maxWidth: 160)
                 .controlSize(.small)
 
                 Picker("", selection: Binding(
-                    get: { mode },
+                    get: { inputMode },
                     set: { newMode in
                         channel.kind = .hardwareInput(deviceUID: uid, inputMode: newMode)
                         state.channelDidMutate(channel)
                     }
                 )) {
                     ForEach(HardwareInputMode.allCases) { m in
-                        Text(m.rawValue).tag(m)
+                        Text(m.shortName).tag(m)
                     }
                 }
                 .labelsHidden()
-                .frame(maxWidth: 175)
+                .frame(maxWidth: 96)
                 .controlSize(.small)
             }
 
             Spacer()
 
-            Button(action: {
+            Menu {
+                ForEach(state.allPresets()) { p in
+                    Button {
+                        state.applyPreset(p, toChannelID: channel.id)
+                    } label: {
+                        if state.activePresetName == p.name {
+                            Label(p.name, systemImage: "checkmark")
+                        } else {
+                            Text(p.name)
+                        }
+                    }
+                }
+                Divider()
+                Button("Save Preset…") {
+                    newPresetName = ""
+                    showSavePresetPopover = true
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Text(state.activePresetName)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(Theme.text0)
+                        .lineLimit(1)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundColor(Theme.text2)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Theme.controlSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .popover(isPresented: $showSavePresetPopover, arrowEdge: .bottom) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Save Custom Preset")
+                        .font(.system(size: 12, weight: .semibold))
+                    TextField("Preset name", text: $newPresetName)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 200)
+                    HStack {
+                        Spacer()
+                        Button("Save") {
+                            let trimmed = newPresetName.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !trimmed.isEmpty {
+                                _ = try? state.saveCustomPreset(name: trimmed, fromChannelID: channel.id)
+                            }
+                            showSavePresetPopover = false
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(Theme.cyan)
+                        .controlSize(.small)
+                    }
+                }
+                .padding(12)
+                .background(Theme.raisedSurface)
+            }
+
+            Button {
                 channel.dsp.bypassAll.toggle()
                 state.channelDidMutate(channel)
-            }) {
+            } label: {
                 HStack(spacing: 5) {
                     Circle()
                         .fill(channel.dsp.bypassAll ? Theme.coral : Theme.emerald)
                         .frame(width: 7, height: 7)
-                    Text(channel.dsp.bypassAll ? "DSP BYPASSED" : "DSP ACTIVE")
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    Text(channel.dsp.bypassAll ? "Bypassed" : "DSP On")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(channel.dsp.bypassAll ? Theme.coral : Theme.text0)
                 }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5)
-                .background(channel.dsp.bypassAll ? Theme.coral.opacity(0.18) : Theme.emerald.opacity(0.15))
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(channel.dsp.bypassAll ? Theme.coral : Theme.emerald, lineWidth: 1))
-                .cornerRadius(6)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(
+                    channel.dsp.bypassAll ? Theme.coral.opacity(0.16) : Theme.controlSurface,
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                )
             }
             .buttonStyle(.plain)
         }
+        .frame(height: 44)
     }
 
-    private var neuralAndPresetStrip: some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 8) {
-                Button(action: {
-                    channel.voiceIsolationEnabled.toggle()
-                    state.channelDidMutate(channel)
-                }) {
-                    HStack(spacing: 5) {
-                        Image(systemName: "waveform.and.magnifyingglass")
-                            .font(.system(size: 11, weight: .semibold))
-                        Text("Voice Isolation (ANE)")
-                            .font(.system(size: 11, weight: .semibold))
-                    }
-                    .foregroundColor(channel.voiceIsolationEnabled ? Theme.bg0 : Theme.text0)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4)
-                    .background(channel.voiceIsolationEnabled ? Theme.violet : Theme.bg3)
-                    .cornerRadius(6)
-                }
-                .buttonStyle(.plain)
+    private var smartControlsPanel: some View {
+        let eq0 = channel.dsp.eqBands.indices.contains(0)
+        let eq2 = channel.dsp.eqBands.indices.contains(2)
+        let eq3 = channel.dsp.eqBands.indices.contains(3)
 
-                if channel.voiceIsolationEnabled {
-                    Slider(
-                        value: Binding(
-                            get: { Double(channel.voiceIsolationStrength) },
-                            set: { channel.voiceIsolationStrength = Float($0); state.channelDidMutate(channel) }
-                        ),
-                        in: 0.1...1.0
-                    )
-                    .tint(Theme.violet)
-                    .frame(width: 80)
-                    .controlSize(.mini)
-
-                    Text("\(Int(channel.voiceIsolationStrength * 100))%")
-                        .font(Theme.mono10)
-                        .foregroundColor(Theme.violet)
-                        .monospacedDigit()
-                }
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(Theme.bg2)
-            .overlay(RoundedRectangle(cornerRadius: 8).stroke(channel.voiceIsolationEnabled ? Theme.violet.opacity(0.6) : Theme.hairline, lineWidth: 1))
-            .cornerRadius(8)
-
-            Spacer()
-
-            Menu {
-                ForEach(state.allPresets()) { p in
-                    Button("\(p.name)  [\(p.tag)]") {
-                        state.applyPreset(p, toChannelID: channel.id)
-                    }
-                }
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "slider.horizontal.3")
-                        .font(.system(size: 11))
-                    Text("Preset: \(state.activePresetName)")
-                        .font(.system(size: 11, weight: .semibold))
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 9))
-                }
-                .foregroundColor(Theme.cyan)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(Theme.cyan.opacity(0.12))
-                .overlay(RoundedRectangle(cornerRadius: 7).stroke(Theme.cyan.opacity(0.4), lineWidth: 1))
-                .cornerRadius(7)
-            }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
-        }
-    }
-
-    private var selfMonitoringCard: some View {
-        let breakdown = state.engine.latencyBreakdown(forChannel: channel.id, channelModel: channel)
-        let monGainStr = channel.monitorVolume <= 0.001 ? "-∞ dB" : String(format: "%+.1f dB", ChannelModel.linearToDb(channel.monitorVolume))
-        return ModuleCard(
-            title: "SELF-MONITORING (INDEPENDENT OF MICFX / STREAM)",
-            accent: Theme.cyan,
-            badge: String(format: "MON %.1fms · MFX %.1fms", breakdown.monitorTotalMs, breakdown.micFXTotalMs)
-        ) {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
-                    Picker("", selection: Binding(
-                        get: { channel.monitorTapMode },
-                        set: {
-                            channel.monitorTapMode = $0
-                            state.channelDidMutate(channel)
-                        }
-                    )) {
-                        ForEach(MonitorTapMode.allCases) { mode in
-                            Text(mode.label).tag(mode)
-                        }
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .controlSize(.small)
-
-                    if !breakdown.monitorSkippedPlugins.isEmpty {
-                        Text("Skips: \(breakdown.monitorSkippedPlugins.joined(separator: ", "))")
-                            .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                            .foregroundColor(Theme.amber)
-                            .lineLimit(1)
-                    }
-                }
-
-                HStack(spacing: 8) {
-                    Button(action: {
-                        channel.mutedMonitor.toggle()
-                        state.channelDidMutate(channel)
-                    }) {
-                        HStack(spacing: 4) {
-                            Image(systemName: channel.mutedMonitor ? "speaker.slash.fill" : "headphones")
-                                .font(.system(size: 10))
-                            Text(channel.mutedMonitor ? "MON MUTED" : "MON ON")
-                                .font(.system(size: 9, weight: .bold, design: .monospaced))
-                        }
-                        .foregroundColor(channel.mutedMonitor ? Theme.bg0 : Theme.cyan)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(channel.mutedMonitor ? Theme.coral : Theme.cyan.opacity(0.14))
-                        .cornerRadius(5)
-                    }
-                    .buttonStyle(.plain)
-
-                    Slider(
-                        value: Binding(
-                            get: { Double(channel.monitorVolume) },
-                            set: {
-                                let prevLink = channel.linkMonitorStream
-                                channel.linkMonitorStream = false
-                                channel.monitorVolume = Float($0)
-                                channel.linkMonitorStream = prevLink
-                                state.channelDidMutate(channel)
-                            }
-                        ),
-                        in: 0.0...1.5
-                    )
-                    .tint(channel.mutedMonitor ? Theme.text2 : Theme.cyan)
-                    .controlSize(.mini)
-
-                    Text("\(Int((channel.monitorVolume * 100).rounded()))% (\(monGainStr))")
-                        .font(Theme.mono10)
-                        .foregroundColor(Theme.text0)
-                        .monospacedDigit()
-                        .frame(width: 96, alignment: .trailing)
-                }
-            }
-        }
-    }
-
-    private var inputAndHPFCard: some View {
-        ModuleCard(
-            title: "INPUT & 24dB/OCT HPF",
-            enabled: Binding(
-                get: { channel.dsp.hpfEnabled },
-                set: { channel.dsp.hpfEnabled = $0; state.channelDidMutate(channel) }
-            ),
-            accent: Theme.coral,
-            badge: channel.dsp.hpfEnabled ? "\(Int(channel.dsp.hpfFreqHz)) Hz" : "OFF"
-        ) {
-            StudioSliderRow(
-                label: "Preamp Trim",
+        return HStack(spacing: 0) {
+            StudioKnob(
+                label: "Gain",
                 value: Binding(
                     get: { channel.dsp.inputGainDb },
                     set: { channel.dsp.inputGainDb = $0; state.channelDidMutate(channel) }
                 ),
                 range: -12...24,
+                defaultValue: 0,
                 unit: " dB",
-                accent: Theme.cyan
+                decimals: 1,
+                accent: Theme.cyan,
+                size: 56,
+                bipolar: true,
+                bypassed: channel.dsp.bypassAll,
+                onCommit: { state.channelDidMutate(channel) }
             )
-            StudioSliderRow(
-                label: "HPF Rumble Cut",
-                value: Binding(
-                    get: { channel.dsp.hpfFreqHz },
-                    set: { channel.dsp.hpfFreqHz = $0; state.channelDidMutate(channel) }
-                ),
-                range: 30...180,
-                unit: " Hz",
-                decimals: 0,
-                accent: Theme.coral
-            )
-            HStack {
-                Toggle("Phase Invert (Ø)", isOn: Binding(
-                    get: { channel.dsp.phaseInvert },
-                    set: { channel.dsp.phaseInvert = $0; state.channelDidMutate(channel) }
-                ))
-                .toggleStyle(.checkbox)
-                .font(.system(size: 10))
-                .foregroundColor(Theme.text1)
-                Spacer()
-            }
-        }
-    }
+            .frame(maxWidth: .infinity)
 
-    private var noiseGateCard: some View {
-        ModuleCard(
-            title: "HYSTERESIS NOISE GATE",
-            enabled: Binding(
-                get: { channel.dsp.gateEnabled },
-                set: { channel.dsp.gateEnabled = $0; state.channelDidMutate(channel) }
-            ),
-            accent: Theme.emerald,
-            badge: "\(Int(channel.dsp.gateThresholdDb)) dB"
-        ) {
-            StudioSliderRow(
-                label: "Threshold",
+            StudioKnob(
+                label: "Warmth",
                 value: Binding(
-                    get: { channel.dsp.gateThresholdDb },
-                    set: { channel.dsp.gateThresholdDb = $0; state.channelDidMutate(channel) }
+                    get: { eq0 ? channel.dsp.eqBands[0].gainDb : 0 },
+                    set: {
+                        guard channel.dsp.eqBands.indices.contains(0) else { return }
+                        channel.dsp.eqEnabled = true
+                        channel.dsp.eqBands[0].enabled = true
+                        channel.dsp.eqBands[0].gainDb = $0
+                        state.channelDidMutate(channel)
+                    }
                 ),
-                range: -70...(-15),
+                range: -12...12,
+                defaultValue: 0,
                 unit: " dB",
-                decimals: 0,
-                accent: Theme.emerald
+                decimals: 1,
+                accent: Theme.cyan,
+                size: 56,
+                bipolar: true,
+                bypassed: channel.dsp.bypassAll || !channel.dsp.eqEnabled,
+                onCommit: { state.channelDidMutate(channel) }
             )
-            StudioSliderRow(
-                label: "Attenuation Floor",
-                value: Binding(
-                    get: { channel.dsp.gateRangeDb },
-                    set: { channel.dsp.gateRangeDb = $0; state.channelDidMutate(channel) }
-                ),
-                range: -60...0,
-                unit: " dB",
-                decimals: 0,
-                accent: Theme.emerald
-            )
-            LiveGateGRView(meters: state.meters, channelID: channel.id)
-        }
-    }
+            .frame(maxWidth: .infinity)
 
-    private var deEsserCard: some View {
-        ModuleCard(
-            title: "SPLIT-BAND DE-ESSER",
-            enabled: Binding(
-                get: { channel.dsp.deesserEnabled },
-                set: { channel.dsp.deesserEnabled = $0; state.channelDidMutate(channel) }
-            ),
-            accent: Theme.violet,
-            badge: String(format: "%.1f kHz", channel.dsp.deesserFreqHz / 1000.0)
-        ) {
-            StudioSliderRow(
-                label: "Sibilance Freq",
+            StudioKnob(
+                label: "Presence",
                 value: Binding(
-                    get: { channel.dsp.deesserFreqHz },
-                    set: { channel.dsp.deesserFreqHz = $0; state.channelDidMutate(channel) }
+                    get: { eq2 ? channel.dsp.eqBands[2].gainDb : 0 },
+                    set: {
+                        guard channel.dsp.eqBands.indices.contains(2) else { return }
+                        channel.dsp.eqEnabled = true
+                        channel.dsp.eqBands[2].enabled = true
+                        channel.dsp.eqBands[2].gainDb = $0
+                        state.channelDidMutate(channel)
+                    }
                 ),
-                range: 4500...9500,
-                unit: " Hz",
-                decimals: 0,
-                accent: Theme.violet
-            )
-            StudioSliderRow(
-                label: "Threshold",
-                value: Binding(
-                    get: { channel.dsp.deesserThresholdDb },
-                    set: { channel.dsp.deesserThresholdDb = $0; state.channelDidMutate(channel) }
-                ),
-                range: -40...(-8),
+                range: -12...12,
+                defaultValue: 0,
                 unit: " dB",
-                decimals: 0,
-                accent: Theme.violet
+                decimals: 1,
+                accent: Theme.emerald,
+                size: 56,
+                bipolar: true,
+                bypassed: channel.dsp.bypassAll || !channel.dsp.eqEnabled,
+                onCommit: { state.channelDidMutate(channel) }
             )
-            LiveDeEsserGRView(meters: state.meters, channelID: channel.id)
-        }
-    }
+            .frame(maxWidth: .infinity)
 
-    private var compressorAndLimiterCard: some View {
-        ModuleCard(
-            title: "VOCAL COMP & CLIPGUARD",
-            enabled: Binding(
-                get: { channel.dsp.compEnabled },
-                set: { channel.dsp.compEnabled = $0; state.channelDidMutate(channel) }
-            ),
-            accent: Theme.amber,
-            badge: String(format: "%.1f:1", channel.dsp.compRatio)
-        ) {
-            StudioSliderRow(
-                label: "Threshold",
+            StudioKnob(
+                label: "Air",
+                value: Binding(
+                    get: { eq3 ? channel.dsp.eqBands[3].gainDb : 0 },
+                    set: {
+                        guard channel.dsp.eqBands.indices.contains(3) else { return }
+                        channel.dsp.eqEnabled = true
+                        channel.dsp.eqBands[3].enabled = true
+                        channel.dsp.eqBands[3].gainDb = $0
+                        state.channelDidMutate(channel)
+                    }
+                ),
+                range: -12...12,
+                defaultValue: 0,
+                unit: " dB",
+                decimals: 1,
+                accent: Theme.violet,
+                size: 56,
+                bipolar: true,
+                bypassed: channel.dsp.bypassAll || !channel.dsp.eqEnabled,
+                onCommit: { state.channelDidMutate(channel) }
+            )
+            .frame(maxWidth: .infinity)
+
+            StudioKnob(
+                label: "Comp",
                 value: Binding(
                     get: { channel.dsp.compThresholdDb },
-                    set: { channel.dsp.compThresholdDb = $0; state.channelDidMutate(channel) }
+                    set: {
+                        channel.dsp.compEnabled = true
+                        channel.dsp.compThresholdDb = $0
+                        state.channelDidMutate(channel)
+                    }
                 ),
                 range: -36...(-4),
+                defaultValue: -18,
                 unit: " dB",
                 decimals: 0,
-                accent: Theme.amber
+                accent: Theme.amber,
+                size: 56,
+                bipolar: false,
+                invertedDisplay: true,
+                bypassed: channel.dsp.bypassAll || !channel.dsp.compEnabled,
+                onCommit: { state.channelDidMutate(channel) }
             )
-            HStack(spacing: 8) {
+            .frame(maxWidth: .infinity)
+        }
+        .padding(.vertical, 14)
+        .padding(.horizontal, 12)
+        .frame(height: 122)
+        .background(Theme.raisedSurface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 0.75))
+    }
+
+    private var voiceIsolationRow: some View {
+        let breakdown = state.engine.latencyBreakdown(forChannel: channel.id, channelModel: channel)
+        let skippedANE = breakdown.monitorSkippedPlugins.contains { $0.localizedCaseInsensitiveContains("Isolation") }
+
+        return HStack(spacing: 12) {
+            Image(systemName: "waveform.and.magnifyingglass")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(channel.voiceIsolationEnabled ? Theme.violet : Theme.text2)
+            Text("Voice Isolation")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundColor(Theme.text0)
+
+            Toggle("", isOn: Binding(
+                get: { channel.voiceIsolationEnabled },
+                set: {
+                    channel.voiceIsolationEnabled = $0
+                    state.channelDidMutate(channel)
+                }
+            ))
+            .labelsHidden()
+            .toggleStyle(.switch)
+            .controlSize(.small)
+
+            if channel.voiceIsolationEnabled {
+                Slider(
+                    value: Binding(
+                        get: { Double(channel.voiceIsolationStrength) },
+                        set: {
+                            channel.voiceIsolationStrength = Float($0)
+                            state.channelDidMutate(channel)
+                        }
+                    ),
+                    in: 0.1...1.0
+                )
+                .tint(Theme.violet)
+                .frame(maxWidth: 160)
+                .controlSize(.small)
+
+                Text("\(Int((channel.voiceIsolationStrength * 100).rounded()))%")
+                    .font(Theme.mono11)
+                    .foregroundColor(Theme.violet)
+                    .monospacedDigit()
+                    .frame(width: 38, alignment: .trailing)
+            }
+
+            Spacer()
+
+            if channel.voiceIsolationEnabled {
+                Text(skippedANE ? "76 ms · Skipped on Monitor" : "76 ms · Active on Monitor")
+                    .font(Theme.mono10)
+                    .foregroundColor(skippedANE ? Theme.emerald : Theme.amber)
+            }
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 48)
+        .background(Theme.raisedSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 0.75))
+    }
+
+    // MARK: - Chain Workspace (Ordered Vertical Signal Path)
+
+    private var chainWorkspace: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                channelHeaderBar
+
+                if let err = state.channelErrors[channel.id] {
+                    errorBanner(err)
+                }
+
+                VStack(spacing: 8) {
+                    ForEach(ChainStage.allCases) { stage in
+                        chainStageCard(stage)
+                    }
+                }
+            }
+            .padding(20)
+        }
+    }
+
+    private func chainStageCard(_ stage: ChainStage) -> some View {
+        let isExpanded = expandedStage == stage
+        let enabled = stageEnabled(stage)
+        let accent = stageAccent(stage)
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+
+        return VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                if let toggleBinding = stageToggleBinding(stage) {
+                    Button {
+                        toggleBinding.wrappedValue.toggle()
+                        state.channelDidMutate(channel)
+                    } label: {
+                        Circle()
+                            .fill(enabled ? accent : Theme.text2.opacity(0.35))
+                            .frame(width: 9, height: 9)
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Circle().fill(accent).frame(width: 9, height: 9)
+                }
+
+                Text(stage.rawValue)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(enabled ? Theme.text0 : Theme.text2)
+
+                Text(stageSummary(stage))
+                    .font(Theme.mono11)
+                    .foregroundColor(Theme.text2)
+                    .monospacedDigit()
+
+                Spacer()
+
+                if stage == .gate || stage == .deEsser || stage == .compressor || stage == .limiter {
+                    StageGRBadge(meters: state.meters, channelID: channel.id, stage: stage)
+                }
+
+                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundColor(Theme.text2)
+                    .frame(width: 16)
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 44)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    expandedStage = isExpanded ? nil : stage
+                }
+            }
+
+            if isExpanded {
+                Divider().overlay(Theme.hairline)
+                stageDetail(stage)
+                    .padding(14)
+            }
+        }
+        .background(Theme.raisedSurface, in: shape)
+        .overlay(shape.strokeBorder(isExpanded ? accent.opacity(0.45) : Theme.hairline, lineWidth: 0.75))
+    }
+
+    @ViewBuilder
+    private func stageDetail(_ stage: ChainStage) -> some View {
+        switch stage {
+        case .isolation:
+            HStack(spacing: 12) {
+                StudioSliderRow(
+                    label: "Strength",
+                    value: Binding(
+                        get: { channel.voiceIsolationStrength * 100 },
+                        set: { channel.voiceIsolationStrength = $0 / 100; state.channelDidMutate(channel) }
+                    ),
+                    range: 10...100,
+                    unit: "%",
+                    decimals: 0,
+                    accent: Theme.violet
+                )
+            }
+        case .inputHPF:
+            VStack(spacing: 10) {
+                HStack(spacing: 16) {
+                    StudioSliderRow(
+                        label: "Preamp Trim",
+                        value: Binding(
+                            get: { channel.dsp.inputGainDb },
+                            set: { channel.dsp.inputGainDb = $0; state.channelDidMutate(channel) }
+                        ),
+                        range: -12...24,
+                        unit: " dB",
+                        accent: Theme.cyan
+                    )
+                    StudioSliderRow(
+                        label: "HPF Cutoff (24 dB/oct)",
+                        value: Binding(
+                            get: { channel.dsp.hpfFreqHz },
+                            set: { channel.dsp.hpfFreqHz = $0; state.channelDidMutate(channel) }
+                        ),
+                        range: 30...180,
+                        unit: " Hz",
+                        decimals: 0,
+                        accent: Theme.coral
+                    )
+                }
+                HStack {
+                    Toggle("Phase Invert (Ø)", isOn: Binding(
+                        get: { channel.dsp.phaseInvert },
+                        set: { channel.dsp.phaseInvert = $0; state.channelDidMutate(channel) }
+                    ))
+                    .font(.system(size: 11))
+                    Spacer()
+                }
+            }
+        case .gate:
+            HStack(spacing: 16) {
+                StudioSliderRow(
+                    label: "Threshold",
+                    value: Binding(
+                        get: { channel.dsp.gateThresholdDb },
+                        set: { channel.dsp.gateThresholdDb = $0; state.channelDidMutate(channel) }
+                    ),
+                    range: -70...(-15),
+                    unit: " dB",
+                    decimals: 0,
+                    accent: Theme.emerald
+                )
+                StudioSliderRow(
+                    label: "Floor",
+                    value: Binding(
+                        get: { channel.dsp.gateRangeDb },
+                        set: { channel.dsp.gateRangeDb = $0; state.channelDidMutate(channel) }
+                    ),
+                    range: -60...0,
+                    unit: " dB",
+                    decimals: 0,
+                    accent: Theme.emerald
+                )
+                StudioSliderRow(
+                    label: "Release",
+                    value: Binding(
+                        get: { channel.dsp.gateReleaseMs },
+                        set: { channel.dsp.gateReleaseMs = $0; state.channelDidMutate(channel) }
+                    ),
+                    range: 20...600,
+                    unit: " ms",
+                    decimals: 0,
+                    accent: Theme.emerald
+                )
+            }
+        case .eq:
+            SpectrumEQView(
+                dsp: $channel.dsp,
+                meters: state.meters,
+                channelID: channel.id,
+                sampleRate: state.sampleRate,
+                height: 170,
+                onCommit: { state.channelDidMutate(channel) }
+            )
+        case .deEsser:
+            HStack(spacing: 16) {
+                StudioSliderRow(
+                    label: "Frequency",
+                    value: Binding(
+                        get: { channel.dsp.deesserFreqHz },
+                        set: { channel.dsp.deesserFreqHz = $0; state.channelDidMutate(channel) }
+                    ),
+                    range: 4500...9500,
+                    unit: " Hz",
+                    decimals: 0,
+                    accent: Theme.violet
+                )
+                StudioSliderRow(
+                    label: "Threshold",
+                    value: Binding(
+                        get: { channel.dsp.deesserThresholdDb },
+                        set: { channel.dsp.deesserThresholdDb = $0; state.channelDidMutate(channel) }
+                    ),
+                    range: -40...(-8),
+                    unit: " dB",
+                    decimals: 0,
+                    accent: Theme.violet
+                )
+                StudioSliderRow(
+                    label: "Max Cut",
+                    value: Binding(
+                        get: { channel.dsp.deesserMaxCutDb },
+                        set: { channel.dsp.deesserMaxCutDb = $0; state.channelDidMutate(channel) }
+                    ),
+                    range: 0...14,
+                    unit: " dB",
+                    decimals: 1,
+                    accent: Theme.violet
+                )
+            }
+        case .compressor:
+            HStack(spacing: 16) {
+                StudioSliderRow(
+                    label: "Threshold",
+                    value: Binding(
+                        get: { channel.dsp.compThresholdDb },
+                        set: { channel.dsp.compThresholdDb = $0; state.channelDidMutate(channel) }
+                    ),
+                    range: -36...(-4),
+                    unit: " dB",
+                    decimals: 0,
+                    accent: Theme.amber
+                )
                 StudioSliderRow(
                     label: "Ratio",
                     value: Binding(
@@ -506,78 +691,178 @@ public struct VoiceStudioView: View {
                     accent: Theme.amber
                 )
             }
-            LiveCompLimGRView(meters: state.meters, channelID: channel.id)
-        }
-    }
-
-    private var fxPluginRackCard: some View {
-        ModuleCard(title: "AU & VST3 FX RACK", accent: Theme.cyan, badge: "\(channel.fxSlots.count)") {
-            VStack(spacing: 5) {
-                if channel.fxSlots.isEmpty {
-                    HStack {
-                        Text("AU (.component) & VST3 (.vst3)")
-                            .font(Theme.mono10)
-                            .foregroundColor(Theme.text2)
-                        Spacer()
-                        Button("+ Add Plugin", action: onOpenPluginBrowser)
-                            .buttonStyle(.borderedProminent)
-                            .tint(Theme.cyan)
-                            .controlSize(.small)
-                    }
-                } else {
-                    ForEach(channel.fxSlots) { slot in
-                        HStack(spacing: 8) {
-                            Button(action: { state.toggleFXSlotBypass(channelID: channel.id, slotID: slot.id) }) {
-                                Circle()
-                                    .fill(slot.bypassed ? Theme.text2.opacity(0.35) : Theme.emerald)
-                                    .frame(width: 8, height: 8)
-                            }
-                            .buttonStyle(.plain)
-
-                            Text(slot.plugin.format.rawValue)
-                                .font(.system(size: 8, weight: .bold, design: .monospaced))
-                                .foregroundColor(slot.plugin.format == .audioUnit ? Theme.cyan : Theme.violet)
-                                .padding(.horizontal, 4)
-                                .padding(.vertical, 1)
-                                .background(Theme.bg0)
-                                .cornerRadius(3)
-
-                            Text(slot.plugin.name)
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundColor(slot.bypassed ? Theme.text2 : Theme.text0)
-
-                            Text(slot.plugin.vendor)
-                                .font(.system(size: 10))
-                                .foregroundColor(Theme.text2)
-
-                            Spacer()
-
-                            Button("Open UI") {
-                                state.openPluginUI(channelID: channel.id, slotID: slot.id)
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
-
-                            Button(action: { state.removeFXSlot(channelID: channel.id, slotID: slot.id) }) {
-                                Image(systemName: "trash")
-                                    .font(.system(size: 10))
-                                    .foregroundColor(Theme.coral)
-                            }
-                            .buttonStyle(.plain)
+        case .limiter:
+            HStack(spacing: 16) {
+                StudioSliderRow(
+                    label: "Ceiling",
+                    value: Binding(
+                        get: { channel.dsp.limiterCeilingDb },
+                        set: { channel.dsp.limiterCeilingDb = $0; state.channelDidMutate(channel) }
+                    ),
+                    range: -6.0...(-0.1),
+                    unit: " dBTP",
+                    decimals: 1,
+                    accent: Theme.coral
+                )
+                StudioSliderRow(
+                    label: "Release",
+                    value: Binding(
+                        get: { channel.dsp.limiterReleaseMs },
+                        set: { channel.dsp.limiterReleaseMs = $0; state.channelDidMutate(channel) }
+                    ),
+                    range: 20...300,
+                    unit: " ms",
+                    decimals: 0,
+                    accent: Theme.coral
+                )
+            }
+        case .plugins:
+            VStack(spacing: 6) {
+                ForEach(Array(channel.fxSlots.enumerated()), id: \.element.id) { idx, slot in
+                    HStack(spacing: 8) {
+                        Button { state.toggleFXSlotBypass(channelID: channel.id, slotID: slot.id) } label: {
+                            Circle()
+                                .fill(slot.bypassed ? Theme.text2.opacity(0.35) : Theme.emerald)
+                                .frame(width: 8, height: 8)
                         }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Theme.bg1)
-                        .cornerRadius(6)
-                    }
-                    HStack {
+                        .buttonStyle(.plain)
+
+                        Text(slot.plugin.format.rawValue)
+                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                            .foregroundColor(slot.plugin.format == .audioUnit ? Theme.cyan : Theme.violet)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(Theme.recessedTrack, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+
+                        Text(slot.plugin.name)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(slot.bypassed ? Theme.text2 : Theme.text0)
+
+                        Text(slot.plugin.vendor)
+                            .font(.system(size: 11))
+                            .foregroundColor(Theme.text2)
+
                         Spacer()
-                        Button("+ Add Plugin", action: onOpenPluginBrowser)
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
+
+                        Button { state.moveFXSlot(channelID: channel.id, slotID: slot.id, direction: -1) } label: {
+                            Image(systemName: "chevron.up").font(.system(size: 9))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(idx == 0)
+                        .foregroundColor(idx == 0 ? Theme.text2.opacity(0.3) : Theme.text1)
+
+                        Button { state.moveFXSlot(channelID: channel.id, slotID: slot.id, direction: 1) } label: {
+                            Image(systemName: "chevron.down").font(.system(size: 9))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(idx == channel.fxSlots.count - 1)
+                        .foregroundColor(idx == channel.fxSlots.count - 1 ? Theme.text2.opacity(0.3) : Theme.text1)
+
+                        Button("Editor") {
+                            state.openPluginUI(channelID: channel.id, slotID: slot.id)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+
+                        Button { state.removeFXSlot(channelID: channel.id, slotID: slot.id) } label: {
+                            Image(systemName: "trash")
+                                .font(.system(size: 10))
+                                .foregroundColor(Theme.coral)
+                        }
+                        .buttonStyle(.plain)
                     }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Theme.recessedTrack.opacity(0.65), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+
+                HStack {
+                    if channel.fxSlots.isEmpty {
+                        Text("No third-party plugins loaded")
+                            .font(.system(size: 11))
+                            .foregroundColor(Theme.text2)
+                    }
+                    Spacer()
+                    Button("+ Add Plugin", action: onOpenPluginBrowser)
+                        .buttonStyle(.borderedProminent)
+                        .tint(Theme.cyan)
+                        .controlSize(.small)
                 }
             }
         }
+    }
+
+    private func stageEnabled(_ stage: ChainStage) -> Bool {
+        switch stage {
+        case .isolation: return channel.voiceIsolationEnabled
+        case .inputHPF: return channel.dsp.hpfEnabled
+        case .gate: return channel.dsp.gateEnabled
+        case .eq: return channel.dsp.eqEnabled
+        case .deEsser: return channel.dsp.deesserEnabled
+        case .compressor: return channel.dsp.compEnabled
+        case .limiter: return channel.dsp.limiterEnabled
+        case .plugins: return !channel.fxSlots.filter { !$0.bypassed }.isEmpty
+        }
+    }
+
+    private func stageAccent(_ stage: ChainStage) -> Color {
+        switch stage {
+        case .isolation: return Theme.violet
+        case .inputHPF: return Theme.coral
+        case .gate: return Theme.emerald
+        case .eq: return Theme.cyan
+        case .deEsser: return Theme.violet
+        case .compressor: return Theme.amber
+        case .limiter: return Theme.coral
+        case .plugins: return Theme.cyan
+        }
+    }
+
+    private func stageToggleBinding(_ stage: ChainStage) -> Binding<Bool>? {
+        switch stage {
+        case .isolation: return $channel.voiceIsolationEnabled
+        case .inputHPF: return $channel.dsp.hpfEnabled
+        case .gate: return $channel.dsp.gateEnabled
+        case .eq: return $channel.dsp.eqEnabled
+        case .deEsser: return $channel.dsp.deesserEnabled
+        case .compressor: return $channel.dsp.compEnabled
+        case .limiter: return $channel.dsp.limiterEnabled
+        case .plugins: return nil
+        }
+    }
+
+    private func stageSummary(_ stage: ChainStage) -> String {
+        switch stage {
+        case .isolation: return channel.voiceIsolationEnabled ? "\(Int(channel.voiceIsolationStrength * 100))%" : "Off"
+        case .inputHPF: return String(format: "%+.1f dB · %d Hz", channel.dsp.inputGainDb, Int(channel.dsp.hpfFreqHz))
+        case .gate: return "\(Int(channel.dsp.gateThresholdDb)) dB"
+        case .eq: return channel.dsp.eqEnabled ? "4 bands" : "Off"
+        case .deEsser: return String(format: "%.1f kHz", channel.dsp.deesserFreqHz / 1000)
+        case .compressor: return String(format: "%.0f dB · %.1f:1", channel.dsp.compThresholdDb, channel.dsp.compRatio)
+        case .limiter: return String(format: "%.1f dBTP", channel.dsp.limiterCeilingDb)
+        case .plugins: return "\(channel.fxSlots.filter { !$0.bypassed }.count) active"
+        }
+    }
+
+    private func errorBanner(_ err: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 11))
+                .foregroundColor(Theme.amber)
+            Text(err)
+                .font(Theme.mono10)
+                .foregroundColor(Theme.amber)
+                .lineLimit(2)
+            Spacer()
+            Button("Reconnect") {
+                state.refreshDevicesAndReconnect()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Theme.amber.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.amber.opacity(0.4), lineWidth: 0.75))
     }
 }

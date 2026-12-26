@@ -3,9 +3,10 @@ import CVoxDSP
 
 private final class EQDragState: ObservableObject {
     @Published var draggingBand: Int? = nil
+    @Published var selectedBand: Int? = nil
 }
 
-/// Isolated pure-Canvas 2048-pt FFT spectrum layer — ZERO layout invalidation at 24-60fps!
+/// Isolated pure-Canvas 2048-pt FFT spectrum layer — zero layout invalidation at 24fps
 private struct LiveFFTCanvas: View {
     @ObservedObject var meters: MeterBus
     let channelID: String
@@ -28,7 +29,7 @@ private struct LiveFFTCanvas: View {
             ctx.fill(
                 specPath,
                 with: .linearGradient(
-                    Gradient(colors: [Theme.cyan.opacity(0.34), Theme.cyan.opacity(0.03)]),
+                    Gradient(colors: [Theme.cyan.opacity(0.18), Theme.cyan.opacity(0.02)]),
                     startPoint: CGPoint(x: 0, y: 0),
                     endPoint: CGPoint(x: 0, y: sz.height)
                 )
@@ -38,11 +39,13 @@ private struct LiveFFTCanvas: View {
     }
 }
 
-/// Interactive Draggable 4-Band Parametric EQ Curve layered over an isolated live FFT Canvas
+/// GarageBand / Logic-style Spectrum & 4-Band Parametric EQ with true sampleRate curve
 public struct SpectrumEQView: View {
     @Binding var dsp: DSPSettingsModel
     let meters: MeterBus
     let channelID: String
+    let sampleRate: Double
+    let height: CGFloat
     let onCommit: () -> Void
 
     @StateObject private var dragState = EQDragState()
@@ -55,10 +58,19 @@ public struct SpectrumEQView: View {
     private let bandColors: [Color] = [Theme.cyan, Theme.amber, Theme.emerald, Theme.violet]
     private let gridFreqs: [Float] = [50, 100, 200, 500, 1000, 2000, 5000, 10000]
 
-    public init(dsp: Binding<DSPSettingsModel>, meters: MeterBus, channelID: String, onCommit: @escaping () -> Void) {
+    public init(
+        dsp: Binding<DSPSettingsModel>,
+        meters: MeterBus,
+        channelID: String,
+        sampleRate: Double = 48000,
+        height: CGFloat = 215,
+        onCommit: @escaping () -> Void
+    ) {
         self._dsp = dsp
         self.meters = meters
         self.channelID = channelID
+        self.sampleRate = sampleRate > 8000 ? sampleRate : 48000
+        self.height = height
         self.onCommit = onCommit
     }
 
@@ -85,13 +97,12 @@ public struct SpectrumEQView: View {
     }
 
     public var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
         ZStack {
-            Theme.bg0
+            Theme.recessedTrack
 
-            // Layer 1: High-FPS live FFT spectrum (isolated — never triggers EQ/GeometryReader rebuild!)
             LiveFFTCanvas(meters: meters, channelID: channelID)
 
-            // Layer 2: Static Grid + Mathematical EQ Transfer Curve + Interactive Draggable Handles
             GeometryReader { geo in
                 let size = geo.size
                 ZStack {
@@ -101,12 +112,12 @@ public struct SpectrumEQView: View {
                             var p = Path()
                             p.move(to: CGPoint(x: x, y: 0))
                             p.addLine(to: CGPoint(x: x, y: sz.height))
-                            ctx.stroke(p, with: .color(Theme.hairline.opacity(0.45)), lineWidth: 0.5)
+                            ctx.stroke(p, with: .color(Theme.hairline.opacity(0.6)), lineWidth: 0.5)
 
                             let label = gf >= 1000 ? "\(Int(gf / 1000))k" : "\(Int(gf))"
                             ctx.draw(
-                                Text(label).font(.system(size: 9, design: .monospaced)).foregroundColor(Theme.text2),
-                                at: CGPoint(x: x + 2, y: sz.height - 9),
+                                Text(label).font(.system(size: 10, design: .monospaced)).foregroundColor(Theme.text2),
+                                at: CGPoint(x: x + 3, y: sz.height - 10),
                                 anchor: .leading
                             )
                         }
@@ -117,7 +128,7 @@ public struct SpectrumEQView: View {
                             p.addLine(to: CGPoint(x: sz.width, y: y))
                             ctx.stroke(
                                 p,
-                                with: .color(gdb == 0 ? Theme.text2.opacity(0.55) : Theme.hairline.opacity(0.35)),
+                                with: .color(gdb == 0 ? Theme.text2.opacity(0.5) : Theme.hairline.opacity(0.4)),
                                 lineWidth: gdb == 0 ? 1.0 : 0.5
                             )
                         }
@@ -126,12 +137,12 @@ public struct SpectrumEQView: View {
                         var curve = Path()
                         var fillCurve = Path()
                         let zeroY = yForGain(0, height: sz.height)
-                        let steps = 160
+                        let steps = 180
 
                         for i in 0...steps {
                             let x = (CGFloat(i) / CGFloat(steps)) * sz.width
                             let f = freqForX(x, width: sz.width)
-                            let db = vox_dsp_eq_magnitude_db(&cParams, 48000, f)
+                            let db = vox_dsp_eq_magnitude_db(&cParams, sampleRate, f)
                             let y = yForGain(db, height: sz.height)
                             if i == 0 {
                                 curve.move(to: CGPoint(x: x, y: y))
@@ -145,7 +156,7 @@ public struct SpectrumEQView: View {
                         fillCurve.addLine(to: CGPoint(x: sz.width, y: zeroY))
                         fillCurve.closeSubpath()
 
-                        ctx.fill(fillCurve, with: .color(Theme.cyan.opacity(dsp.bypassAll ? 0.04 : 0.12)))
+                        ctx.fill(fillCurve, with: .color(Theme.cyan.opacity(dsp.bypassAll ? 0.03 : 0.10)))
                         ctx.stroke(
                             curve,
                             with: .color(dsp.bypassAll ? Theme.text2 : Theme.cyan),
@@ -157,7 +168,7 @@ public struct SpectrumEQView: View {
                             var hp = Path()
                             hp.move(to: CGPoint(x: hx, y: 0))
                             hp.addLine(to: CGPoint(x: hx, y: sz.height))
-                            ctx.stroke(hp, with: .color(Theme.coral.opacity(0.6)), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
+                            ctx.stroke(hp, with: .color(Theme.coral.opacity(0.6)), style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
                         }
                     }
 
@@ -166,17 +177,16 @@ public struct SpectrumEQView: View {
                         let color = bandColors[idx % bandColors.count]
                         let x = xForFreq(band.freqHz, width: size.width)
                         let y = yForGain(band.gainDb, height: size.height)
+                        let isDragging = dragState.draggingBand == idx
 
                         ZStack {
                             Circle()
-                                .fill(band.enabled ? color : Theme.bg3)
-                                .frame(width: dragState.draggingBand == idx ? 18 : 14, height: dragState.draggingBand == idx ? 18 : 14)
-                                .overlay(Circle().stroke(Color.white.opacity(0.85), lineWidth: 1.5))
-                                .shadow(color: band.enabled ? color.opacity(0.65) : .clear, radius: 5)
-                            Text("\(idx + 1)")
-                                .font(.system(size: 8, weight: .bold, design: .monospaced))
-                                .foregroundColor(band.enabled ? Theme.bg0 : Theme.text2)
+                                .fill(band.enabled ? color : Theme.controlSurface)
+                                .frame(width: isDragging ? 15 : 12, height: isDragging ? 15 : 12)
+                                .overlay(Circle().stroke(Color.white.opacity(0.9), lineWidth: 1.5))
                         }
+                        .frame(width: 28, height: 28)
+                        .contentShape(Circle())
                         .position(x: x, y: y)
                         .gesture(
                             DragGesture(minimumDistance: 0)
@@ -190,8 +200,12 @@ public struct SpectrumEQView: View {
                                     dsp = updated
                                     onCommit()
                                 }
-                                .onEnded { _ in
+                                .onEnded { val in
+                                    let moved = hypot(val.translation.width, val.translation.height)
                                     dragState.draggingBand = nil
+                                    if moved < 4 {
+                                        dragState.selectedBand = idx
+                                    }
                                     onCommit()
                                 }
                         )
@@ -201,27 +215,102 @@ public struct SpectrumEQView: View {
                             dsp = updated
                             onCommit()
                         }
+                        .popover(
+                            isPresented: Binding(
+                                get: { dragState.selectedBand == idx },
+                                set: { if !$0 && dragState.selectedBand == idx { dragState.selectedBand = nil } }
+                            ),
+                            arrowEdge: .top
+                        ) {
+                            bandEditorPopover(idx: idx, color: color)
+                        }
                     }
 
                     if let idx = dragState.draggingBand, idx < dsp.eqBands.count {
                         let b = dsp.eqBands[idx]
                         let freqStr = b.freqHz >= 1000 ? String(format: "%.2f kHz", b.freqHz / 1000) : String(format: "%.0f Hz", b.freqHz)
                         Text("\(b.name)  \(freqStr)  \(String(format: "%+.1f dB", b.gainDb))")
-                            .font(Theme.mono10)
+                            .font(Theme.mono11)
                             .foregroundColor(Theme.text0)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(Theme.bg2.opacity(0.95))
-                            .overlay(RoundedRectangle(cornerRadius: 4).stroke(bandColors[idx], lineWidth: 1))
-                            .cornerRadius(4)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Theme.raisedSurface.opacity(0.95), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(bandColors[idx], lineWidth: 1))
                             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                            .padding(8)
+                            .padding(10)
                     }
                 }
             }
         }
-        .frame(height: 144)
-        .clipShape(RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Theme.hairline, lineWidth: 1))
+        .frame(height: height)
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(Theme.hairline, lineWidth: 0.75))
+    }
+
+    private func bandEditorPopover(idx: Int, color: Color) -> some View {
+        let b = dsp.eqBands[idx]
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Circle().fill(color).frame(width: 8, height: 8)
+                Text(b.name)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(Theme.text0)
+                Spacer()
+                Toggle("", isOn: Binding(
+                    get: { dsp.eqBands[idx].enabled },
+                    set: { dsp.eqBands[idx].enabled = $0; onCommit() }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+            }
+
+            StudioSliderRow(
+                label: "Frequency",
+                value: Binding(
+                    get: { dsp.eqBands[idx].freqHz },
+                    set: { dsp.eqBands[idx].freqHz = $0; onCommit() }
+                ),
+                range: 30...18000,
+                unit: " Hz",
+                decimals: 0,
+                accent: color
+            )
+            StudioSliderRow(
+                label: "Gain",
+                value: Binding(
+                    get: { dsp.eqBands[idx].gainDb },
+                    set: { dsp.eqBands[idx].gainDb = $0; onCommit() }
+                ),
+                range: -15...15,
+                unit: " dB",
+                decimals: 1,
+                accent: color
+            )
+            StudioSliderRow(
+                label: "Q",
+                value: Binding(
+                    get: { dsp.eqBands[idx].q },
+                    set: { dsp.eqBands[idx].q = $0; onCommit() }
+                ),
+                range: 0.3...4.0,
+                unit: "",
+                decimals: 2,
+                accent: color
+            )
+            Picker("Type", selection: Binding(
+                get: { dsp.eqBands[idx].type },
+                set: { dsp.eqBands[idx].type = $0; onCommit() }
+            )) {
+                ForEach([EQBandTypeModel.lowShelf, .peak, .highShelf], id: \.self) { t in
+                    Text(t.label).tag(t)
+                }
+            }
+            .pickerStyle(.segmented)
+            .controlSize(.small)
+        }
+        .padding(12)
+        .frame(width: 240)
+        .background(Theme.raisedSurface)
     }
 }

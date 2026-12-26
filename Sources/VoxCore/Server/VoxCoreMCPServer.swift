@@ -778,24 +778,170 @@ public enum VoxCoreMCPServer {
             if let cmpId = strArg("compareTakeId"), let t = state.voiceLabStore.loadTake(id: cmpId) {
                 if state.compareTakeID != t.id { state.toggleCompareTake(t) }
             }
+            if let loop = boolArg("loop") {
+                state.setVoiceLabLoop(loop)
+            }
+            if let seekFrac = doubleArg("seekFraction") {
+                state.seekVoiceLab(toFraction: seekFrac)
+            }
             switch action {
             case "stop":
                 state.engine.voiceLab.stopPlayback()
                 state.voiceLabPlaying = false
-                state.voiceLabPlaybackProgress = 0
+                state.voiceLabTelemetry.playbackProgress = 0
             case "play", "switch":
                 let slotStr = strArg("slot") ?? "takeAProcessed"
                 let slot = VoiceLabRecorder.PlaybackSlot(rawValue: slotStr) ?? .takeAProcessed
                 if action == "switch" && state.engine.voiceLab.isPlaying {
-                    state.voiceLabPlaybackSlot = slot
-                    state.engine.voiceLab.switchPlaybackSlot(slot)
+                    state.switchVoiceLabSlotLive(slot)
                 } else {
                     state.playOrSwitchVoiceLab(slot: slot)
                 }
             default:
                 return fail("action must be play, switch, or stop")
             }
-            return ok(["ok": true, "playing": state.voiceLabPlaying, "slot": state.voiceLabPlaybackSlot.rawValue])
+            return ok([
+                "ok": true,
+                "playing": state.voiceLabPlaying,
+                "slot": state.voiceLabPlaybackSlot.rawValue,
+                "loop": state.voiceLabLoopEnabled,
+                "progress": state.voiceLabTelemetry.playbackProgress
+            ])
+
+        case "voice_lab_get_waveform":
+            guard let rawId = strArg("id"), !rawId.isEmpty else { return fail("id is required") }
+            let targetId = rawId == "latest" ? (state.voiceLabTakes.first?.id ?? "") : rawId
+            guard let take = state.voiceLabStore.loadTake(id: targetId) else {
+                return fail("Recording not found: \(rawId)")
+            }
+            let buckets = max(16, min(512, intArg("buckets") ?? 160))
+            let includeAudition = boolArg("includeAudition") ?? true
+            do {
+                let (raw, proc) = try state.voiceLabStore.loadAudio(for: take)
+                let rawEnv = VoiceLabWaveform.buildEnvelope(left: raw.left, right: raw.right, buckets: buckets)
+                let procEnv = VoiceLabWaveform.buildEnvelope(left: proc.left, right: proc.right, buckets: buckets)
+                func encodeBuckets(_ arr: [WaveformBucket]) -> [[String: Double]] {
+                    arr.map { ["min": Double($0.min), "max": Double($0.max), "rms": Double($0.rms)] }
+                }
+                var resp: [String: Any] = [
+                    "id": take.id,
+                    "buckets": rawEnv.count,
+                    "durationSeconds": take.snapshot.durationSeconds,
+                    "sampleRate": take.snapshot.sampleRate,
+                    "raw": encodeBuckets(rawEnv),
+                    "processed": encodeBuckets(procEnv)
+                ]
+                if includeAudition {
+                    let audRes = VoiceLabAuditionRenderer.renderAudition(
+                        rawL: raw.left, rawR: raw.right,
+                        sampleRate: raw.sampleRate,
+                        dsp: state.voiceLabAuditionDSP,
+                        buckets: buckets
+                    )
+                    resp["auditionPreset"] = state.voiceLabAuditionPresetName
+                    resp["audition"] = encodeBuckets(audRes.waveform)
+                    resp["auditionMetrics"] = encodeCodable(audRes.metrics)
+                }
+                return ok(resp)
+            } catch {
+                return fail("Failed to load take audio: \(error.localizedDescription)")
+            }
+
+        case "voice_lab_audition_preset":
+            let rawTakeId = strArg("takeId") ?? state.selectedTakeID ?? state.voiceLabTakes.first?.id ?? ""
+            let targetId = rawTakeId == "latest" ? (state.voiceLabTakes.first?.id ?? "") : rawTakeId
+            guard let take = state.voiceLabStore.loadTake(id: targetId) else {
+                return fail("Recording not found: \(rawTakeId)")
+            }
+            if state.selectedTakeID != take.id {
+                state.selectVoiceLabTake(take)
+            }
+            if let presetName = strArg("preset") {
+                guard let preset = state.allPresets().first(where: {
+                    $0.name.caseInsensitiveCompare(presetName) == .orderedSame ||
+                    $0.id.caseInsensitiveCompare(presetName) == .orderedSame
+                }) else {
+                    return fail("Preset not found: \(presetName)")
+                }
+                state.selectAuditionPreset(preset)
+            }
+            var nextDSP = state.voiceLabAuditionDSP
+            if let dspDict = args["dsp"] as? [String: Any] {
+                func dNum(_ key: String) -> Float? {
+                    if let d = dspDict[key] as? Double { return Float(d) }
+                    if let i = dspDict[key] as? Int { return Float(i) }
+                    if let n = dspDict[key] as? NSNumber { return n.floatValue }
+                    return nil
+                }
+                if let v = dspDict["bypassAll"] as? Bool { nextDSP.bypassAll = v }
+                if let v = dNum("inputGainDb") { nextDSP.inputGainDb = max(-12, min(24, v)) }
+                if let v = dspDict["hpfEnabled"] as? Bool { nextDSP.hpfEnabled = v }
+                if let v = dNum("hpfFreqHz") { nextDSP.hpfFreqHz = max(30, min(180, v)) }
+                if let v = dspDict["gateEnabled"] as? Bool { nextDSP.gateEnabled = v }
+                if let v = dNum("gateThresholdDb") { nextDSP.gateThresholdDb = max(-70, min(-15, v)) }
+                if let v = dspDict["eqEnabled"] as? Bool { nextDSP.eqEnabled = v }
+                if let v = dspDict["deesserEnabled"] as? Bool { nextDSP.deesserEnabled = v }
+                if let v = dspDict["compEnabled"] as? Bool { nextDSP.compEnabled = v }
+                if let v = dNum("compThresholdDb") { nextDSP.compThresholdDb = max(-36, min(-4, v)) }
+                if let v = dNum("compRatio") { nextDSP.compRatio = max(1.2, min(10, v)) }
+                if let v = dNum("compMakeupDb") { nextDSP.compMakeupDb = max(0, min(16, v)) }
+                if let v = dNum("limiterCeilingDb") { nextDSP.limiterCeilingDb = max(-6, min(-0.1, v)) }
+            }
+            let aneOn = boolArg("voiceIsolationEnabled")
+            let aneStr = doubleArg("voiceIsolationStrength").map { Float(max(0.0, min(1.0, $0))) }
+            if args["dsp"] != nil || aneOn != nil || aneStr != nil {
+                state.updateAuditionDSP(nextDSP, voiceIsolationEnabled: aneOn, voiceIsolationStrength: aneStr)
+            }
+            if let loop = boolArg("loop") {
+                state.setVoiceLabLoop(loop)
+            }
+            let autoplay = boolArg("autoplay") ?? false
+            if autoplay {
+                state.playOrSwitchVoiceLab(slot: .takeAAudition)
+            } else {
+                state.voiceLabPlaybackSlot = .takeAAudition
+            }
+            let rawAudio = try? state.voiceLabStore.loadAudio(for: take).raw
+            let audRes = rawAudio.map {
+                VoiceLabAuditionRenderer.renderAudition(
+                    rawL: $0.left, rawR: $0.right,
+                    sampleRate: $0.sampleRate,
+                    dsp: state.voiceLabAuditionDSP,
+                    buckets: 160
+                )
+            }
+            return ok([
+                "ok": true,
+                "takeId": take.id,
+                "presetName": state.voiceLabAuditionPresetName,
+                "playing": state.voiceLabPlaying,
+                "loop": state.voiceLabLoopEnabled,
+                "waveformBucketCount": audRes?.waveform.count ?? state.voiceLabAuditionWaveform.count,
+                "metrics": [
+                    "raw": encodeCodable(take.snapshot.metrics.raw),
+                    "savedProcessed": encodeCodable(take.snapshot.metrics.processed),
+                    "audition": encodeCodable(audRes?.metrics ?? state.voiceLabAuditionMetrics ?? take.snapshot.metrics.processed)
+                ]
+            ])
+
+        case "voice_lab_apply_audition":
+            let undo = boolArg("undo") ?? false
+            if undo {
+                guard state.canUndoLiveMicApply else {
+                    return fail("No audition apply to undo")
+                }
+                state.undoApplyAuditionToLiveMic()
+                return ok(["ok": true, "undone": true, "activePreset": state.activePresetName])
+            }
+            guard let idx = resolveChannelIndex() else { return fail("No channel found") }
+            let chID = state.channels[idx].id
+            state.applyAuditionToLiveMic(channelID: chID)
+            return ok([
+                "ok": true,
+                "channelId": chID,
+                "appliedPreset": state.activePresetName,
+                "canUndo": state.canUndoLiveMicApply
+            ])
 
         // 8. App Preferences & Driver
         case "get_preferences":
@@ -1047,12 +1193,32 @@ public enum VoxCoreMCPServer {
             tool("voice_lab_restore_recording", "Restore a saved take's DSP & ANE settings onto a channel.", properties: [
                 "id": prop("string", "Take ID"), "channelId": chID
             ], required: ["id"]),
-            tool("voice_lab_playback", "Control sample-accurate Take A/B playback on the Monitor bus.", properties: [
+            tool("voice_lab_playback", "Control sample-accurate Take A/B & live preset audition playback on the Monitor bus.", properties: [
                 "action": prop("string", "Playback action", enumValues: ["play", "switch", "stop"]),
                 "takeId": prop("string", "Take A ID to load"),
                 "compareTakeId": prop("string", "Take B ID to load"),
-                "slot": prop("string", "Playback slot", enumValues: ["takeARaw", "takeAProcessed", "takeBRaw", "takeBProcessed"])
+                "slot": prop("string", "Playback slot", enumValues: ["takeARaw", "takeAProcessed", "takeBRaw", "takeBProcessed", "takeAAudition"]),
+                "loop": prop("boolean", "Enable/disable looping playback"),
+                "seekFraction": prop("number", "Seek cursor 0.0..1.0")
             ], required: ["action"]),
+            tool("voice_lab_get_waveform", "Get downsampled Raw, Processed, and optional live Audition waveform envelopes for a saved take.", properties: [
+                "id": prop("string", "Take ID or 'latest'"),
+                "buckets": prop("integer", "Number of envelope buckets (16..512, default 160)"),
+                "includeAudition": prop("boolean", "Include rendered preview waveform for current audition DSP")
+            ], required: ["id"]),
+            tool("voice_lab_audition_preset", "Re-process a saved take's raw.wav through a preset or DSP overrides in real time and return updated metrics.", properties: [
+                "takeId": prop("string", "Take ID or 'latest'"),
+                "preset": prop("string", "Preset name or ID to audition"),
+                "dsp": prop("object", "Optional partial DSP overrides (inputGainDb, hpfFreqHz, compThresholdDb, compRatio, etc.)"),
+                "voiceIsolationEnabled": prop("boolean", "Optional ANE Voice Isolation toggle for audition"),
+                "voiceIsolationStrength": prop("number", "Optional ANE strength 0.0..1.0"),
+                "autoplay": prop("boolean", "Start looping audition playback on Monitor bus"),
+                "loop": prop("boolean", "Enable/disable looping (default true)")
+            ]),
+            tool("voice_lab_apply_audition", "Apply the current Voice Lab audition preset/DSP to the live mic channel (preserving faders, mutes, monitor tap mode) or undo.", properties: [
+                "channelId": chID,
+                "undo": prop("boolean", "Revert the last audition apply")
+            ]),
 
             tool("get_preferences", "Read app preferences (launchAtLogin, autoCheckUpdates, port, paths, driver status)."),
             tool("set_preferences", "Update app preferences.", properties: [

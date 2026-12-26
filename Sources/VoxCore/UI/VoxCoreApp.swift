@@ -14,9 +14,41 @@ public final class MeterBus: ObservableObject {
     @Published public var xrunCount: Int = 0
 }
 
+public enum WorkspaceTab: String, CaseIterable, Identifiable {
+    case tone = "Tone"
+    case chain = "Chain"
+    case voiceLab = "Voice Lab"
+
+    public var id: String { rawValue }
+}
+
+/// Dedicated 24fps telemetry publisher for Voice Lab waveforms, record timer, and playhead
+/// so root AppState never invalidates sliders, knobs, or preset pills during capture/playback.
+@MainActor
+public final class VoiceLabTelemetry: ObservableObject {
+    @Published public var recordProgress: Double = 0
+    @Published public var recordElapsedSeconds: Double = 0
+    @Published public var liveRawWaveform: [WaveformBucket] = []
+    @Published public var liveProcWaveform: [WaveformBucket] = []
+    @Published public var playbackProgress: Double = 0
+    @Published public var auditionPeakDb: Float = -96
+    @Published public var auditionLufs: Float = -70
+}
+
+private struct LiveMicUndoSnapshot {
+    let channelID: String
+    let dsp: DSPSettingsModel
+    let voiceIsolationEnabled: Bool
+    let voiceIsolationStrength: Float
+    let presetName: String
+}
+
 @MainActor
 public final class AppState: ObservableObject {
     public let meters = MeterBus()
+    public let voiceLabTelemetry = VoiceLabTelemetry()
+
+    @Published public var selectedWorkspaceTab: WorkspaceTab = .tone
 
     @Published public var channels: [ChannelModel] = []
     @Published public var selectedChannelID: String = "mic-1"
@@ -63,6 +95,19 @@ public final class AppState: ObservableObject {
     @Published public var voiceLabPlaybackSlot: VoiceLabRecorder.PlaybackSlot = .takeAProcessed
     @Published public var voiceLabPlaybackProgress: Double = 0
     @Published public var voiceLabStatusMessage: String? = nil
+    @Published public var voiceLabRawWaveform: [WaveformBucket] = []
+    @Published public var voiceLabProcWaveform: [WaveformBucket] = []
+    @Published public var voiceLabAuditionWaveform: [WaveformBucket] = []
+    @Published public var voiceLabAuditionMetrics: VoiceLabChannelMetrics? = nil
+    @Published public var voiceLabAuditionPresetName: String = "SM7B Broadcast"
+    @Published public var voiceLabAuditionDSP: DSPSettingsModel = SM7BPresets.all[0].dsp
+    @Published public var voiceLabAuditionANEEnabled: Bool = false
+    @Published public var voiceLabAuditionANEStrength: Float = 0.65
+    @Published public var voiceLabAuditionANEUnavailable: Bool = false
+    @Published public var voiceLabLoopEnabled: Bool = true
+    @Published public var voiceLabLoopStart: Double = 0.0
+    @Published public var voiceLabLoopEnd: Double = 1.0
+    @Published public var canUndoLiveMicApply: Bool = false
 
     public let engine = VoxAudioEngine()
     public let dataDirectory: URL
@@ -74,6 +119,13 @@ public final class AppState: ObservableObject {
     private var meterTimer: Timer?
     private var topologyDebounceWork: DispatchWorkItem?
     private var topologyFollowupWork: DispatchWorkItem?
+    private var configSaveWorkItem: DispatchWorkItem?
+    private var auditionRenderTask: Task<Void, Never>?
+    private var auditionANETask: Task<Void, Never>?
+    private var cachedTakeARawL: [Float] = []
+    private var cachedTakeARawR: [Float] = []
+    private var cachedTakeASampleRate: Double = 48000
+    private var liveMicUndoSnapshot: LiveMicUndoSnapshot? = nil
     private var pendingForceReconnect: Bool = false
     private let configURL: URL
 
@@ -110,6 +162,15 @@ public final class AppState: ObservableObject {
         if server.port != apiPort {
             server = ControlServer(port: apiPort)
         }
+
+        voiceLabAuditionPresetName = activePresetName
+        if let mic = channels.first(where: { $0.kind.isHardware }) ?? channels.first {
+            voiceLabAuditionDSP = mic.dsp
+            voiceLabAuditionANEEnabled = mic.voiceIsolationEnabled
+            voiceLabAuditionANEStrength = mic.voiceIsolationStrength
+        }
+        engine.voiceLab.loopEnabled = voiceLabLoopEnabled
+        engine.voiceLab.prepareAuditionEngine(sampleRate: sampleRate, dsp: voiceLabAuditionDSP)
 
         voiceLabTakes = voiceLabStore.loadAllTakes()
         if let first = voiceLabTakes.first {
@@ -318,9 +379,24 @@ public final class AppState: ObservableObject {
     }
 
     public func prepareForTermination() {
+        configSaveWorkItem?.cancel()
+        configSaveWorkItem = nil
+        auditionRenderTask?.cancel()
+        auditionANETask?.cancel()
         saveConfiguration()
         server.stop()
         engine.stopAll()
+    }
+
+    public func scheduleConfigurationSave() {
+        configSaveWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.saveConfiguration()
+            }
+        }
+        configSaveWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
     }
 
     public func importStableConfigIfDev() -> String {
@@ -497,7 +573,7 @@ public final class AppState: ObservableObject {
         }
         engine.updateChannel(ch)
         channelErrors = engine.channelErrors
-        saveConfiguration()
+        scheduleConfigurationSave()
         server.broadcastState()
     }
 
@@ -506,7 +582,7 @@ public final class AppState: ObservableObject {
             monVol: monitorMasterVolume, strVol: streamMasterVolume, mfxVol: micFXMasterVolume,
             monMute: monitorMasterMuted, strMute: streamMasterMuted, mfxMute: micFXMasterMuted
         )
-        saveConfiguration()
+        scheduleConfigurationSave()
         server.broadcastState()
     }
 
@@ -623,18 +699,43 @@ public final class AppState: ObservableObject {
         server.broadcastState()
     }
 
+    public func moveFXSlot(channelID: String, slotID: String, direction: Int) {
+        guard let cIdx = channels.firstIndex(where: { $0.id == channelID }),
+              let sIdx = channels[cIdx].fxSlots.firstIndex(where: { $0.id == slotID }) else { return }
+        let target = sIdx + direction
+        guard target >= 0, target < channels[cIdx].fxSlots.count else { return }
+        let item = channels[cIdx].fxSlots.remove(at: sIdx)
+        channels[cIdx].fxSlots.insert(item, at: target)
+        let order = channels[cIdx].fxSlots.map { $0.id }
+        engine.reorderPlugins(channelID: channelID, orderedSlotIDs: order)
+        scheduleConfigurationSave()
+        server.broadcastState()
+    }
+
     public func openPluginUI(channelID: String, slotID: String) {
         engine.openPluginUI(channelID: channelID, slotID: slotID)
     }
 
     // MARK: - Voice Lab
+    private func primaryHardwareChannel() -> ChannelModel? {
+        if let sel = channels.first(where: { $0.id == selectedChannelID && $0.kind.isHardware }) {
+            return sel
+        }
+        return channels.first(where: { $0.kind.isHardware }) ?? channels.first
+    }
+
     public func toggleVoiceLabRecord() {
         if engine.voiceLab.isRecording {
             finishVoiceLabRecording()
         } else {
-            let sr = engine.activeSampleRate(forChannel: channels.first?.id ?? "mic-1")
+            let micID = primaryHardwareChannel()?.id ?? "mic-1"
+            let sr = engine.activeSampleRate(forChannel: micID)
             voiceLabStatusMessage = nil
             voiceLabPlaying = false
+            voiceLabTelemetry.recordProgress = 0
+            voiceLabTelemetry.recordElapsedSeconds = 0
+            voiceLabTelemetry.liveRawWaveform = []
+            voiceLabTelemetry.liveProcWaveform = []
             engine.voiceLab.startRecording(durationSeconds: voiceLabDurationSeconds, sampleRate: sr)
             isVoiceLabRecording = true
             voiceLabProgress = 0
@@ -644,11 +745,12 @@ public final class AppState: ObservableObject {
     private func finishVoiceLabRecording() {
         isVoiceLabRecording = false
         voiceLabProgress = 0
+        voiceLabTelemetry.recordProgress = 0
         guard let captured = engine.voiceLab.stopRecording() else {
             voiceLabStatusMessage = "Recording too short — speak for at least 0.5s."
             return
         }
-        guard let mic = channels.first else { return }
+        guard let mic = primaryHardwareChannel() else { return }
 
         let inputUID: String
         let inputName: String
@@ -694,10 +796,19 @@ public final class AppState: ObservableObject {
         let plugins = engine.capturePluginChainSnapshots(forChannel: mic.id)
         let bf = bufferFrames
 
+        cachedTakeARawL = captured.rawL
+        cachedTakeARawR = captured.rawR
+        cachedTakeASampleRate = captured.sampleRate
+        voiceLabRawWaveform = VoiceLabWaveform.buildEnvelope(left: captured.rawL, right: captured.rawR, buckets: 240)
+        voiceLabProcWaveform = VoiceLabWaveform.buildEnvelope(left: captured.procL, right: captured.procR, buckets: 240)
+        engine.voiceLab.prepareAuditionEngine(sampleRate: sampleRate, dsp: voiceLabAuditionDSP)
         engine.voiceLab.loadPlaybackTakeA(
             rawL: captured.rawL, rawR: captured.rawR,
-            procL: captured.procL, procR: captured.procR
+            procL: captured.procL, procR: captured.procR,
+            sourceSampleRate: captured.sampleRate,
+            playbackSampleRate: sampleRate
         )
+        scheduleAuditionRender(runANEPass: voiceLabAuditionANEEnabled)
 
         do {
             let take = try voiceLabStore.saveTake(
@@ -727,7 +838,20 @@ public final class AppState: ObservableObject {
     private func loadTakeIntoPlaybackSlotA(_ take: VoiceLabTake) {
         do {
             let (raw, proc) = try voiceLabStore.loadAudio(for: take)
-            engine.voiceLab.loadPlaybackTakeA(rawL: raw.left, rawR: raw.right, procL: proc.left, procR: proc.right)
+            cachedTakeARawL = raw.left
+            cachedTakeARawR = raw.right
+            cachedTakeASampleRate = raw.sampleRate
+            voiceLabRawWaveform = VoiceLabWaveform.buildEnvelope(left: raw.left, right: raw.right, buckets: 240)
+            voiceLabProcWaveform = VoiceLabWaveform.buildEnvelope(left: proc.left, right: proc.right, buckets: 240)
+            engine.voiceLab.prepareAuditionEngine(sampleRate: sampleRate, dsp: voiceLabAuditionDSP)
+            engine.voiceLab.loadPlaybackTakeA(
+                rawL: raw.left, rawR: raw.right,
+                procL: proc.left, procR: proc.right,
+                sourceSampleRate: raw.sampleRate,
+                playbackSampleRate: sampleRate
+            )
+            voiceLabAuditionANEUnavailable = false
+            scheduleAuditionRender(runANEPass: voiceLabAuditionANEEnabled)
             voiceLabStatusMessage = nil
         } catch {
             voiceLabStatusMessage = "Could not load take audio: \(error.localizedDescription)"
@@ -760,15 +884,171 @@ public final class AppState: ObservableObject {
                 engine.voiceLab.stopPlayback()
                 voiceLabPlaying = false
                 voiceLabPlaybackProgress = 0
+                voiceLabTelemetry.playbackProgress = 0
             } else {
                 voiceLabPlaybackSlot = slot
                 engine.voiceLab.switchPlaybackSlot(slot)
             }
         } else {
+            if slot == .takeAAudition {
+                engine.voiceLab.prepareAuditionEngine(sampleRate: sampleRate, dsp: voiceLabAuditionDSP)
+            }
             voiceLabPlaybackSlot = slot
             engine.voiceLab.startPlayback(slot: slot)
             voiceLabPlaying = engine.voiceLab.isPlaying
         }
+    }
+
+    public func switchVoiceLabSlotLive(_ slot: VoiceLabRecorder.PlaybackSlot) {
+        voiceLabPlaybackSlot = slot
+        if slot == .takeAAudition {
+            engine.voiceLab.prepareAuditionEngine(sampleRate: sampleRate, dsp: voiceLabAuditionDSP)
+        }
+        if engine.voiceLab.isPlaying {
+            engine.voiceLab.switchPlaybackSlot(slot)
+        }
+    }
+
+    public func seekVoiceLab(toFraction fraction: Double) {
+        let clamped = max(0.0, min(0.9999, fraction))
+        engine.voiceLab.seek(toFraction: clamped)
+        voiceLabTelemetry.playbackProgress = clamped
+    }
+
+    public func setVoiceLabLoop(_ enabled: Bool) {
+        voiceLabLoopEnabled = enabled
+        engine.voiceLab.loopEnabled = enabled
+    }
+
+    public func setVoiceLabLoopRange(start: Double, end: Double) {
+        let s = max(0.0, min(0.99, start))
+        let e = max(s + 0.01, min(1.0, end))
+        voiceLabLoopStart = s
+        voiceLabLoopEnd = e
+        engine.voiceLab.setLoopRange(start: s, end: e)
+    }
+
+    public func selectAuditionPreset(_ preset: VoicePreset) {
+        voiceLabAuditionPresetName = preset.name
+        voiceLabAuditionDSP = preset.dsp
+        voiceLabAuditionANEEnabled = preset.voiceIsolation
+        voiceLabAuditionANEStrength = preset.voiceIsolationStrength
+        voiceLabAuditionANEUnavailable = false
+        engine.voiceLab.updateAuditionDSP(preset.dsp, crossfade: true)
+        scheduleAuditionRender(runANEPass: preset.voiceIsolation)
+    }
+
+    public func updateAuditionDSP(
+        _ dsp: DSPSettingsModel,
+        voiceIsolationEnabled: Bool? = nil,
+        voiceIsolationStrength: Float? = nil
+    ) {
+        var aneChanged = false
+        voiceLabAuditionDSP = dsp
+        if let en = voiceIsolationEnabled, en != voiceLabAuditionANEEnabled {
+            voiceLabAuditionANEEnabled = en
+            aneChanged = true
+        }
+        if let st = voiceIsolationStrength, abs(st - voiceLabAuditionANEStrength) > 0.001 {
+            voiceLabAuditionANEStrength = st
+            aneChanged = true
+        }
+        engine.voiceLab.updateAuditionDSP(dsp, crossfade: false)
+        scheduleAuditionRender(runANEPass: aneChanged && voiceLabAuditionANEEnabled)
+    }
+
+    private func scheduleAuditionRender(runANEPass: Bool) {
+        let rawL = cachedTakeARawL
+        let rawR = cachedTakeARawR
+        let sr = cachedTakeASampleRate > 8000 ? cachedTakeASampleRate : sampleRate
+        let dsp = voiceLabAuditionDSP
+        let aneEnabled = voiceLabAuditionANEEnabled
+        let aneStrength = voiceLabAuditionANEStrength
+
+        guard !rawL.isEmpty else {
+            voiceLabAuditionWaveform = []
+            voiceLabAuditionMetrics = nil
+            return
+        }
+
+        if !aneEnabled {
+            auditionANETask?.cancel()
+            voiceLabAuditionANEUnavailable = false
+            engine.voiceLab.setAuditionIsolatedRaw(left: nil, right: nil)
+        } else if runANEPass {
+            auditionANETask?.cancel()
+            auditionANETask = Task { [weak self] in
+                let isoOut = await VoiceLabAuditionRenderer.renderVoiceIsolationPass(
+                    rawL: rawL, rawR: rawR, sampleRate: sr, strength: aneStrength
+                )
+                guard !Task.isCancelled, let self = self else { return }
+                await MainActor.run {
+                    if let iso = isoOut {
+                        self.voiceLabAuditionANEUnavailable = false
+                        let resampledL = VoiceLabWaveform.resampleLinear(iso.left, fromRate: sr, toRate: self.sampleRate)
+                        let resampledR = VoiceLabWaveform.resampleLinear(iso.right, fromRate: sr, toRate: self.sampleRate)
+                        self.engine.voiceLab.setAuditionIsolatedRaw(left: resampledL, right: resampledR)
+                    } else {
+                        self.voiceLabAuditionANEUnavailable = true
+                        self.engine.voiceLab.setAuditionIsolatedRaw(left: nil, right: nil)
+                    }
+                }
+            }
+        }
+
+        auditionRenderTask?.cancel()
+        auditionRenderTask = Task { [weak self] in
+            let res = await Task.detached(priority: .userInitiated) {
+                VoiceLabAuditionRenderer.renderAudition(
+                    rawL: rawL, rawR: rawR, sampleRate: sr, dsp: dsp, buckets: 240, anesApplied: aneEnabled
+                )
+            }.value
+            guard !Task.isCancelled, let self = self else { return }
+            await MainActor.run {
+                self.voiceLabAuditionWaveform = res.waveform
+                self.voiceLabAuditionMetrics = res.metrics
+            }
+        }
+    }
+
+    public func applyAuditionToLiveMic(channelID: String? = nil) {
+        let target: ChannelModel?
+        if let cid = channelID {
+            target = channels.first(where: { $0.id == cid })
+        } else {
+            target = primaryHardwareChannel()
+        }
+        guard let ch = target, let idx = channels.firstIndex(where: { $0.id == ch.id }) else { return }
+
+        liveMicUndoSnapshot = LiveMicUndoSnapshot(
+            channelID: ch.id,
+            dsp: ch.dsp,
+            voiceIsolationEnabled: ch.voiceIsolationEnabled,
+            voiceIsolationStrength: ch.voiceIsolationStrength,
+            presetName: activePresetName
+        )
+        canUndoLiveMicApply = true
+
+        // Preserve faders, mutes, and monitorTapMode!
+        channels[idx].dsp = voiceLabAuditionDSP
+        channels[idx].voiceIsolationEnabled = voiceLabAuditionANEEnabled
+        channels[idx].voiceIsolationStrength = voiceLabAuditionANEStrength
+        activePresetName = voiceLabAuditionPresetName
+        channelDidMutate(channels[idx])
+        voiceLabStatusMessage = "Applied '\(voiceLabAuditionPresetName)' to \(ch.name)."
+    }
+
+    public func undoApplyAuditionToLiveMic() {
+        guard let snap = liveMicUndoSnapshot,
+              let idx = channels.firstIndex(where: { $0.id == snap.channelID }) else { return }
+        channels[idx].dsp = snap.dsp
+        channels[idx].voiceIsolationEnabled = snap.voiceIsolationEnabled
+        channels[idx].voiceIsolationStrength = snap.voiceIsolationStrength
+        activePresetName = snap.presetName
+        liveMicUndoSnapshot = nil
+        canUndoLiveMicApply = false
+        channelDidMutate(channels[idx])
+        voiceLabStatusMessage = "Reverted live mic DSP to '\(snap.presetName)'."
     }
 
     public func updateVoiceLabTakeMetadata(id: String, label: String, notes: String) {
@@ -824,6 +1104,39 @@ public final class AppState: ObservableObject {
         NSWorkspace.shared.open(voiceLabStore.directory)
     }
 
+    public func captureWindowSnapshot(name: String) -> URL? {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
+        let safeName = name.unicodeScalars.filter { allowed.contains($0) }.map(String.init).joined()
+        guard !safeName.isEmpty else { return nil }
+        guard let win = NSApp.windows.first(where: { $0.frame.width > 500 && $0.frame.height > 400 }),
+              let targetView = win.contentView?.superview ?? win.contentView else {
+            return nil
+        }
+        win.orderFrontRegardless()
+        win.displayIfNeeded()
+        targetView.layoutSubtreeIfNeeded()
+
+        let bounds = targetView.bounds
+        guard bounds.width > 0, bounds.height > 0,
+              let rep = targetView.bitmapImageRepForCachingDisplay(in: bounds) else {
+            return nil
+        }
+        targetView.cacheDisplay(in: bounds, to: rep)
+        guard let pngData = rep.representation(using: .png, properties: [:]) else {
+            return nil
+        }
+
+        let dir = dataDirectory.appendingPathComponent("Snapshots", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let outURL = dir.appendingPathComponent("\(safeName).png")
+        do {
+            try pngData.write(to: outURL, options: .atomic)
+            return outURL
+        } catch {
+            return nil
+        }
+    }
+
     public func copyTakePath(_ take: VoiceLabTake) {
         let pb = NSPasteboard.general
         pb.clearContents()
@@ -849,16 +1162,27 @@ public final class AppState: ObservableObject {
                 }
 
                 if self.isVoiceLabRecording {
-                    self.voiceLabProgress = self.engine.voiceLab.recordProgress
+                    let prog = self.engine.voiceLab.recordProgress
+                    let elapsed = self.engine.voiceLab.recordElapsedSeconds
+                    let wf = self.engine.voiceLab.liveRecordingWaveforms()
+                    self.voiceLabTelemetry.recordProgress = prog
+                    self.voiceLabTelemetry.recordElapsedSeconds = elapsed
+                    self.voiceLabTelemetry.liveRawWaveform = wf.raw
+                    self.voiceLabTelemetry.liveProcWaveform = wf.proc
                     if !self.engine.voiceLab.isRecording {
                         self.finishVoiceLabRecording()
                     }
                 }
                 if self.voiceLabPlaying {
-                    self.voiceLabPlaybackProgress = self.engine.voiceLab.playbackProgress
+                    self.voiceLabTelemetry.playbackProgress = self.engine.voiceLab.playbackProgress
+                    if self.voiceLabPlaybackSlot == .takeAAudition {
+                        let m = self.engine.voiceLab.auditionLiveMeters()
+                        self.voiceLabTelemetry.auditionPeakDb = m.peakDb
+                        self.voiceLabTelemetry.auditionLufs = m.lufs
+                    }
                     if !self.engine.voiceLab.isPlaying {
                         self.voiceLabPlaying = false
-                        self.voiceLabPlaybackProgress = 0
+                        self.voiceLabTelemetry.playbackProgress = 0
                     }
                 }
             }
@@ -1054,6 +1378,9 @@ public final class AppState: ObservableObject {
             "mcpTokenPath": mcpTokenURL.path,
             "recordingsDir": voiceLabStore.directory.path,
             "voiceLabTakeCount": voiceLabTakes.count,
+            "selectedTab": selectedWorkspaceTab.rawValue,
+            "voiceLabAuditionPreset": voiceLabAuditionPresetName,
+            "voiceLabLooping": voiceLabLoopEnabled,
             "activePreset": activePresetName,
             "presets": allPresets().map { $0.name },
             "driverLoaded": driverLoaded,
@@ -1252,6 +1579,26 @@ public final class AppState: ObservableObject {
             channelDidMutate(channels[idx])
             return ["ok": true, "state": buildAPISnapshot()]
 
+        case "select_tab":
+            guard let tabStr = payload["tab"] as? String else {
+                return ["ok": false, "error": "Missing tab"]
+            }
+            switch tabStr.lowercased() {
+            case "tone": selectedWorkspaceTab = .tone
+            case "chain": selectedWorkspaceTab = .chain
+            case "voicelab", "voice_lab", "voice lab": selectedWorkspaceTab = .voiceLab
+            default:
+                return ["ok": false, "error": "Invalid tab (expected tone, chain, or voiceLab)"]
+            }
+            return ["ok": true, "state": buildAPISnapshot()]
+
+        case "capture_snapshot":
+            let name = (payload["name"] as? String) ?? "snapshot"
+            guard let url = captureWindowSnapshot(name: name) else {
+                return ["ok": false, "error": "Could not capture main window snapshot"]
+            }
+            return ["ok": true, "path": url.path]
+
         default:
             return ["ok": false, "error": "Unknown action \(action)"]
         }
@@ -1262,160 +1609,79 @@ private struct LiveCPUPill: View {
     @ObservedObject var meters: MeterBus
 
     var body: some View {
-        Text(String(format: "DSP %.1f%%", meters.cpuLoadPercent))
-            .font(.system(size: 10, weight: .semibold, design: .monospaced))
-            .foregroundColor(Theme.text1)
-            .frame(width: 62, alignment: .center)
-            .padding(.vertical, 2)
-            .background(Theme.text1.opacity(0.13))
-            .cornerRadius(4)
-            .monospacedDigit()
+        LabeledContent("DSP CPU") {
+            Text(String(format: "%.1f%%", meters.cpuLoadPercent))
+                .font(Theme.mono11)
+                .foregroundColor(Theme.text0)
+                .monospacedDigit()
+        }
     }
 }
 
-// MARK: - Main Window View
+private struct LiveXRunRow: View {
+    @ObservedObject var meters: MeterBus
+
+    var body: some View {
+        LabeledContent("XRuns") {
+            Text("\(meters.xrunCount)")
+                .font(Theme.mono11)
+                .foregroundColor(meters.xrunCount > 0 ? Theme.amber : Theme.emerald)
+                .monospacedDigit()
+        }
+    }
+}
+
+// MARK: - Main Frameless Liquid Glass Window
 public struct MainConsoleView: View {
     @ObservedObject var state: AppState
+    @State private var showDiagnosticsPopover: Bool = false
 
     public init(state: AppState) {
         self.state = state
     }
 
+    private var hasEngineWarning: Bool {
+        !state.driverLoaded || state.driverStatus.needsUpdate || !state.channelErrors.isEmpty
+    }
+
+    private var formattedSampleRate: String {
+        let khz = state.sampleRate / 1000.0
+        if khz == floor(khz) { return "\(Int(khz)) kHz" }
+        return String(format: "%.1f kHz", khz)
+    }
+
     public var body: some View {
         VStack(spacing: 0) {
-            // Top Studio Telemetry Bar
-            HStack(spacing: 12) {
-                HStack(spacing: 6) {
-                    Image(systemName: "waveform.circle.fill")
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundColor(Theme.cyan)
-                    Text(VoxCoreStorage.isDevBuild ? "VOXCORE DEV" : "VOXCORE")
-                        .font(.system(size: 13, weight: .heavy, design: .monospaced))
-                        .foregroundColor(Theme.text0)
-                }
+            unifiedGlassHeader
 
-                Divider().frame(height: 16)
+            Rectangle()
+                .fill(Theme.hairline)
+                .frame(height: 0.75)
 
-                telemetryPill("48 kHz", color: Theme.emerald)
-                telemetryPill(String(format: "%.1f ms", state.latencyMs), color: Theme.cyan)
-                LiveCPUPill(meters: state.meters)
-                telemetryPill(
-                    state.driverStatus.needsUpdate ? "HAL UPDATE" : (state.driverLoaded ? "HAL LIVE" : "HAL INSTALL"),
-                    color: (state.driverLoaded && !state.driverStatus.needsUpdate) ? Theme.emerald : Theme.amber
-                )
-                    .onTapGesture { state.showSettings = true }
-
-                Spacer()
-
-                Button(action: { state.showAddApp = true }) {
-                    Label("Add App", systemImage: "plus.app")
-                        .font(.system(size: 11, weight: .semibold))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-
-                Button(action: { state.showSettings = true }) {
-                    Image(systemName: "gearshape.fill")
-                        .font(.system(size: 12))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
-            .background(Theme.bg0)
-            .overlay(Rectangle().frame(height: 1).foregroundColor(Theme.hairline), alignment: .bottom)
-
-            // Main Split: Left Mixer Deck + Right Voice Studio Inspector
+            // Main Split: Permanent Dual-Mix Mixer Deck (508pt) + Right Workspace
             HStack(spacing: 0) {
-                // Left: Channel Strips + Master Output Buses
-                VStack(spacing: 10) {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach($state.channels) { $ch in
-                                ChannelStripView(
-                                    channel: $ch,
-                                    meters: state.meters,
-                                    isSelected: state.selectedChannelID == ch.id,
-                                    errorMessage: state.channelErrors[ch.id],
-                                    onSelect: { state.selectedChannelID = ch.id },
-                                    onChange: { state.channelDidMutate(ch) },
-                                    onDelete: ch.kind.isHardware ? nil : { state.removeChannel(ch.id) }
-                                )
-                            }
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.top, 12)
-                    }
+                mixerDeck
+                    .frame(width: 508)
+                    .background(Theme.deckBg)
+                    .overlay(Rectangle().fill(Theme.hairline).frame(width: 0.75), alignment: .trailing)
 
-                    Spacer(minLength: 4)
-
-                    // Master Bus Output Section
-                    VStack(spacing: 6) {
-                        HStack {
-                            Text("OUTPUT BUSES")
-                                .font(.system(size: 9, weight: .bold, design: .monospaced))
-                                .foregroundColor(Theme.text2)
-                            Spacer()
-                        }
-                        MasterBusCard(
-                            title: "Monitor Mix",
-                            subtitle: state.outputDevices.first { $0.uid == state.monitorOutputUID }?.name ?? "Default",
-                            accent: Theme.cyan,
-                            active: state.engine.isMonitorRunning,
-                            bus: .monitor,
-                            volume: $state.monitorMasterVolume,
-                            muted: $state.monitorMasterMuted,
-                            meters: state.meters,
-                            onChange: { state.mastersDidMutate() }
-                        )
-                        MasterBusCard(
-                            title: "VoxCore MicFX",
-                            subtitle: state.driverLoaded ? "Virtual Mic Device" : "Install HAL Driver",
-                            accent: Theme.emerald,
-                            active: state.driverLoaded,
-                            bus: .micFX,
-                            volume: $state.micFXMasterVolume,
-                            muted: $state.micFXMasterMuted,
-                            meters: state.meters,
-                            onChange: { state.mastersDidMutate() }
-                        )
-                        MasterBusCard(
-                            title: "VoxCore Stream",
-                            subtitle: state.driverLoaded ? "Virtual Stream Submix" : "Install HAL Driver",
-                            accent: Theme.violet,
-                            active: state.driverLoaded,
-                            bus: .stream,
-                            volume: $state.streamMasterVolume,
-                            muted: $state.streamMasterMuted,
-                            meters: state.meters,
-                            onChange: { state.mastersDidMutate() }
-                        )
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 12)
-                }
-                .frame(width: 392)
-                .background(Theme.bg0)
-                .overlay(Rectangle().frame(width: 1).foregroundColor(Theme.hairline), alignment: .trailing)
-
-                // Right: Voice Studio Inspector
-                if let idx = state.channels.firstIndex(where: { $0.id == state.selectedChannelID }) {
-                    VoiceStudioView(
-                        state: state,
-                        channel: $state.channels[idx],
-                        onOpenPluginBrowser: { state.showPluginBrowser = true }
-                    )
-                } else {
-                    Text("Select a channel")
-                        .foregroundColor(Theme.text2)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(Theme.bg1)
-                }
+                rightWorkspace
+                    .frame(minWidth: 560, maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Theme.windowBg)
             }
+
+            Rectangle()
+                .fill(Theme.hairline)
+                .frame(height: 0.75)
+
+            masterFooter
+                .frame(height: 72)
+                .background(Theme.deckBg)
         }
+        .background(Theme.windowBg)
+        .ignoresSafeArea(.container, edges: .top)
         .preferredColorScheme(.dark)
-        .frame(minWidth: 1080, minHeight: 720)
+        .frame(minWidth: 1080, minHeight: 700)
         .sheet(isPresented: $state.showPluginBrowser) {
             PluginBrowserSheet(state: state, targetChannelID: state.selectedChannelID)
         }
@@ -1427,13 +1693,267 @@ public struct MainConsoleView: View {
         }
     }
 
-    private func telemetryPill(_ text: String, color: Color) -> some View {
-        Text(text)
-            .font(.system(size: 10, weight: .semibold, design: .monospaced))
-            .foregroundColor(color)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2)
-            .background(color.opacity(0.13))
-            .cornerRadius(4)
+    // MARK: - 56pt Frameless Liquid Glass Header
+
+    private var unifiedGlassHeader: some View {
+        ZStack {
+            // Native frameless window drag handle spanning empty header space
+            WindowDragArea()
+
+            // Left & Right pinned groups so center tab switcher sits strictly centered
+            HStack(spacing: 12) {
+                HStack(spacing: 8) {
+                    Image(systemName: "waveform.circle.fill")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(Theme.cyan)
+                    Text("VoxCore")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(Theme.text0)
+                    if VoxCoreStorage.isDevBuild {
+                        Text("DEV")
+                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                            .foregroundColor(Theme.amber)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(Theme.amber.opacity(0.16), in: Capsule())
+                    }
+                    Button {
+                        state.showAddApp = true
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(Theme.text1)
+                            .frame(width: 26, height: 24)
+                            .background(Theme.controlSurface.opacity(0.75), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Add App Channel")
+                }
+                .padding(.leading, 84)
+
+                Spacer()
+
+                HStack(spacing: 8) {
+                    Button {
+                        showDiagnosticsPopover.toggle()
+                    } label: {
+                        HStack(spacing: 6) {
+                            if hasEngineWarning {
+                                Circle()
+                                    .fill(Theme.amber)
+                                    .frame(width: 6, height: 6)
+                            }
+                            Text("\(formattedSampleRate) · \(String(format: "%.1f ms", state.latencyMs))")
+                                .font(Theme.mono11)
+                                .foregroundColor(Theme.text1)
+                                .monospacedDigit()
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .voxGlass(radius: 12)
+                    }
+                    .buttonStyle(.plain)
+                    .popover(isPresented: $showDiagnosticsPopover, arrowEdge: .bottom) {
+                        diagnosticsPopover
+                    }
+
+                    Button {
+                        state.showSettings = true
+                    } label: {
+                        Image(systemName: "gearshape")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundColor(Theme.text1)
+                            .frame(width: 28, height: 26)
+                            .background(Theme.controlSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Settings")
+                }
+                .padding(.trailing, 14)
+            }
+
+            // Dead-center Tone · Chain · Voice Lab Liquid Glass Tab Switcher
+            VoxGlassGroup {
+                HStack(spacing: 2) {
+                    ForEach(WorkspaceTab.allCases) { tab in
+                        let selected = state.selectedWorkspaceTab == tab
+                        Button {
+                            state.selectedWorkspaceTab = tab
+                        } label: {
+                            Text(tab.rawValue)
+                                .font(.system(size: 12, weight: selected ? .semibold : .medium))
+                                .foregroundColor(selected ? Theme.text0 : Theme.text1)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 5)
+                                .background(
+                                    selected ? Theme.controlSurface : Color.clear,
+                                    in: Capsule()
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(3)
+                .voxGlass(radius: 18)
+            }
+        }
+        .frame(height: 52)
+        .background(
+            Rectangle()
+                .fill(Theme.deckBg.opacity(0.86))
+        )
+    }
+
+    private var diagnosticsPopover: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Engine Diagnostics")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundColor(Theme.text0)
+            LiveCPUPill(meters: state.meters)
+            LiveXRunRow(meters: state.meters)
+            LabeledContent("Buffer") {
+                Text("\(state.bufferFrames) frames")
+                    .font(Theme.mono11)
+                    .foregroundColor(Theme.text0)
+            }
+            LabeledContent("HAL Driver") {
+                Text(state.driverStatus.needsUpdate ? "Update Available" : (state.driverLoaded ? "Live" : "Not Installed"))
+                    .font(Theme.mono11)
+                    .foregroundColor((state.driverLoaded && !state.driverStatus.needsUpdate) ? Theme.emerald : Theme.amber)
+            }
+            LabeledContent("Freedeck WS") {
+                Text("\(state.wsClientsCount) connected")
+                    .font(Theme.mono11)
+                    .foregroundColor(Theme.text1)
+            }
+            if !state.channelErrors.isEmpty {
+                Divider().overlay(Theme.hairline)
+                ForEach(state.channelErrors.sorted(by: { $0.key < $1.key }), id: \.key) { k, v in
+                    Text("\(k): \(v)")
+                        .font(Theme.mono10)
+                        .foregroundColor(Theme.amber)
+                        .lineLimit(2)
+                }
+            }
+            HStack {
+                Button("Reconnect") {
+                    state.refreshDevicesAndReconnect()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                Spacer()
+                Button("Settings") {
+                    showDiagnosticsPopover = false
+                    state.showSettings = true
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(Theme.cyan)
+                .controlSize(.small)
+            }
+            .padding(.top, 4)
+        }
+        .padding(14)
+        .frame(width: 260)
+        .background(Theme.raisedSurface)
+    }
+
+    // MARK: - Permanent Dual-Mix Channel Deck
+
+    private var mixerDeck: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach($state.channels) { $ch in
+                    let breakdown = state.engine.latencyBreakdown(forChannel: ch.id, channelModel: ch)
+                    ChannelStripView(
+                        channel: $ch,
+                        meters: state.meters,
+                        isSelected: state.selectedChannelID == ch.id,
+                        errorMessage: state.channelErrors[ch.id],
+                        latencyMs: breakdown.monitorTotalMs,
+                        skippedPlugins: breakdown.monitorSkippedPlugins,
+                        onSelect: { state.selectedChannelID = ch.id },
+                        onChange: { state.channelDidMutate(ch) },
+                        onDelete: ch.kind.isHardware ? nil : { state.removeChannel(ch.id) }
+                    )
+                }
+            }
+            .padding(12)
+        }
+    }
+
+    // MARK: - Right Workspace
+
+    @ViewBuilder
+    private var rightWorkspace: some View {
+        if let idx = state.channels.firstIndex(where: { $0.id == state.selectedChannelID }) {
+            switch state.selectedWorkspaceTab {
+            case .tone, .chain:
+                VoiceStudioView(
+                    state: state,
+                    channel: $state.channels[idx],
+                    mode: state.selectedWorkspaceTab,
+                    onOpenPluginBrowser: { state.showPluginBrowser = true }
+                )
+            case .voiceLab:
+                VoiceLabHistoryView(state: state, channel: state.channels[idx])
+            }
+        } else {
+            Text("Select a channel")
+                .foregroundColor(Theme.text2)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    // MARK: - 72pt Three-Bus Horizontal Master Footer
+
+    private var masterFooter: some View {
+        let monName = state.outputDevices.first { $0.uid == state.monitorOutputUID }?.name ?? "Default"
+        return HStack(spacing: 0) {
+            MasterBusFooterCell(
+                title: "Monitor",
+                subtitle: monName,
+                icon: "headphones",
+                accent: Theme.cyan,
+                active: state.engine.isMonitorRunning,
+                bus: .monitor,
+                volume: $state.monitorMasterVolume,
+                muted: $state.monitorMasterMuted,
+                meters: state.meters,
+                onChange: { state.mastersDidMutate() },
+                outputDevices: state.outputDevices,
+                selectedOutputUID: state.monitorOutputUID,
+                onSelectOutput: { state.setMonitorOutput($0) }
+            )
+
+            Rectangle().fill(Theme.hairline).frame(width: 0.75)
+
+            MasterBusFooterCell(
+                title: "Stream",
+                subtitle: state.driverLoaded ? "VoxCore Stream" : "Driver Offline",
+                icon: "dot.radiowaves.left.and.right",
+                accent: Theme.violet,
+                active: state.driverLoaded,
+                bus: .stream,
+                volume: $state.streamMasterVolume,
+                muted: $state.streamMasterMuted,
+                meters: state.meters,
+                onChange: { state.mastersDidMutate() }
+            )
+
+            Rectangle().fill(Theme.hairline).frame(width: 0.75)
+
+            MasterBusFooterCell(
+                title: "MicFX",
+                subtitle: state.driverLoaded ? "VoxCore MicFX" : "Driver Offline",
+                icon: "waveform.badge.mic",
+                accent: Theme.emerald,
+                active: state.driverLoaded,
+                bus: .micFX,
+                volume: $state.micFXMasterVolume,
+                muted: $state.micFXMasterMuted,
+                meters: state.meters,
+                onChange: { state.mastersDidMutate() }
+            )
+        }
     }
 }
