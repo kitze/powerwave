@@ -54,7 +54,7 @@ final class MCPServerTests: XCTestCase {
             "params": ["protocolVersion": "2025-03-26"]
         ])
         let serverInfo = ((initResp?["result"] as? [String: Any])?["serverInfo"] as? [String: Any])
-        XCTAssertEqual(serverInfo?["name"] as? String, "voxcore")
+        XCTAssertEqual(serverInfo?["name"] as? String, "powerwave")
 
         // Notification returns nil (HTTP 202)
         let notif = try await rpc(["jsonrpc": "2.0", "method": "notifications/initialized"])
@@ -87,7 +87,7 @@ final class MCPServerTests: XCTestCase {
         // 1. State / meters / devices / latency
         let (st, e1) = try await callTool("get_state")
         XCTAssertFalse(e1)
-        XCTAssertEqual(st["app"] as? String, "VoxCore")
+        XCTAssertEqual(st["app"] as? String, "PowerWave")
 
         let (_, e2) = try await callTool("get_meters", args: ["includeSpectrum": true])
         XCTAssertFalse(e2)
