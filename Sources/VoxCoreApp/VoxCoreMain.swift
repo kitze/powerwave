@@ -66,7 +66,14 @@ struct VoxCoreApplication: App {
         .defaultSize(width: 1320, height: 820)
         .windowResizability(.contentMinSize)
         .commands {
-            CommandGroup(replacing: .appSettings) {
+            CommandGroup(after: .appInfo) {
+                if !VoxCoreStorage.isDevBuild {
+                    Button("Check for Updates…") {
+                        showMainConsole()
+                        updater.checkForUpdates(state: state, openSettingsOnInlineStatus: true)
+                    }
+                }
+                Divider()
                 Button("Settings…") {
                     showMainConsole()
                     state.showSettings = true
@@ -78,14 +85,6 @@ struct VoxCoreApplication: App {
                     .keyboardShortcut("1", modifiers: .command)
                 Button("Voice Lab") { state.selectedWorkspaceTab = .voiceLab }
                     .keyboardShortcut("2", modifiers: .command)
-            }
-            if !VoxCoreStorage.isDevBuild {
-                CommandGroup(after: .appInfo) {
-                    Button("Check for Updates…") {
-                        showMainConsole()
-                        updater.checkForUpdates(state: state, openSettingsOnInlineStatus: true)
-                    }
-                }
             }
         }
 
