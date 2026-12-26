@@ -170,9 +170,17 @@ public struct ChannelStripView: View {
                 .buttonStyle(.plain)
             }
 
-            // Status pills (ANE + FX count + LUFS)
+            // Status pills (Tap mode / ANE + FX count + LUFS)
             HStack(spacing: 4) {
-                if channel.voiceIsolationEnabled {
+                if ui.activeBus == .monitor && channel.kind.isHardware {
+                    Text(channel.monitorTapMode.shortLabel)
+                        .font(.system(size: 8, weight: .bold, design: .monospaced))
+                        .foregroundColor(channel.monitorTapMode == .full ? Theme.amber : Theme.cyan)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background((channel.monitorTapMode == .full ? Theme.amber : Theme.cyan).opacity(0.16))
+                        .cornerRadius(3)
+                } else if channel.voiceIsolationEnabled {
                     Text("ANE")
                         .font(.system(size: 8, weight: .bold, design: .monospaced))
                         .foregroundColor(Theme.violet)

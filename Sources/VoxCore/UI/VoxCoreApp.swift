@@ -2,6 +2,7 @@ import SwiftUI
 import AppKit
 import AVFoundation
 import Combine
+import ServiceManagement
 
 /// Dedicated high-frequency telemetry publisher so root AppState never triggers
 /// full-tree SwiftUI rebuilds on meter ticks.
@@ -24,6 +25,7 @@ public final class AppState: ObservableObject {
     @Published public var outputDevices: [CoreAudioDeviceInfo] = []
     @Published public var monitorOutputUID: String = ""
     @Published public var bufferFrames: UInt32 = 128
+    @Published public var sampleRate: Double = 48000
 
     @Published public var monitorMasterVolume: Float = 1.0
     @Published public var streamMasterVolume: Float = 1.0
@@ -36,6 +38,8 @@ public final class AppState: ObservableObject {
 
     @Published public var availablePlugins: [AvailablePlugin] = []
     @Published public var activePresetName: String = "SM7B Broadcast"
+    @Published public var customPresets: [VoicePreset] = []
+    @Published public var preferences: AppPreferences = AppPreferences()
 
     @Published public var driverLoaded: Bool = false
     @Published public var driverStatus: DriverStatus = .notInstalled(bundled: nil)
@@ -71,8 +75,8 @@ public final class AppState: ObservableObject {
     private var pendingForceReconnect: Bool = false
     private let configURL: URL
 
-    public init() {
-        let appSup = VoxCoreStorage.appSupportDirectory()
+    public init(dataDirectoryOverride: URL? = nil, startEngineAndServer: Bool = true) {
+        let appSup = dataDirectoryOverride ?? VoxCoreStorage.appSupportDirectory()
         try? FileManager.default.createDirectory(at: appSup, withIntermediateDirectories: true)
         self.dataDirectory = appSup
         self.configURL = appSup.appendingPathComponent("config.json")
@@ -82,7 +86,9 @@ public final class AppState: ObservableObject {
         self.server = ControlServer(port: initialPort)
 
         refreshDevices()
-        availablePlugins = PluginScanner.scanAll()
+        if startEngineAndServer {
+            availablePlugins = PluginScanner.scanAll()
+        }
 
         if !loadConfiguration() {
             setupDefaultWorkspace()
@@ -100,6 +106,8 @@ public final class AppState: ObservableObject {
             loadTakeIntoPlaybackSlotA(first)
         }
 
+        engine.setSampleRate(sampleRate)
+
         engine.onHardwareTopologyChanged = { [weak self] serviceRestarted in
             Task { @MainActor [weak self] in
                 self?.scheduleHardwareTopologyReconnect(serviceRestarted: serviceRestarted)
@@ -111,10 +119,191 @@ public final class AppState: ObservableObject {
             }
         }
 
-        ensureMicrophonePermission()
-        startControlServer()
-        startMeterLoop()
+        if startEngineAndServer {
+            ensureMicrophonePermission()
+            startControlServer()
+            startMeterLoop()
+            startEngine(forceRestart: true)
+        }
+    }
+
+    public func setSampleRate(_ rate: Double) {
+        let allowed: [Double] = [44100, 48000, 96000]
+        guard allowed.contains(rate) else { return }
+        sampleRate = rate
+        engine.setSampleRate(rate)
+        saveConfiguration()
         startEngine(forceRestart: true)
+        server.broadcastState()
+    }
+
+    public func setLaunchAtLogin(_ enabled: Bool) {
+        preferences.launchAtLogin = enabled
+        if #available(macOS 13.0, *) {
+            do {
+                if enabled {
+                    try SMAppService.mainApp.register()
+                } else {
+                    try SMAppService.mainApp.unregister()
+                }
+            } catch {
+                NSLog("[VoxCore] SMAppService login item update failed: %@", error.localizedDescription)
+            }
+        }
+        saveConfiguration()
+    }
+
+    public func setAutoCheckUpdates(_ enabled: Bool) {
+        preferences.autoCheckUpdates = enabled
+        saveConfiguration()
+    }
+
+    public func allPresets() -> [VoicePreset] {
+        SM7BPresets.all + customPresets
+    }
+
+    public func findPreset(named nameOrId: String) -> VoicePreset? {
+        allPresets().first {
+            $0.name.caseInsensitiveCompare(nameOrId) == .orderedSame || $0.id == nameOrId
+        }
+    }
+
+    public func saveCustomPreset(name: String, tag: String = "Custom", fromChannelID channelID: String, overwrite: Bool = true) throws -> VoicePreset {
+        guard let ch = channels.first(where: { $0.id == channelID }) else {
+            throw NSError(domain: "VoxCore", code: 1, userInfo: [NSLocalizedDescriptionKey: "Channel not found"])
+        }
+        if SM7BPresets.all.contains(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) {
+            throw NSError(domain: "VoxCore", code: 2, userInfo: [NSLocalizedDescriptionKey: "Cannot overwrite built-in preset '\(name)'"])
+        }
+        if let existingIdx = customPresets.firstIndex(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) {
+            if !overwrite {
+                throw NSError(domain: "VoxCore", code: 3, userInfo: [NSLocalizedDescriptionKey: "Preset '\(name)' already exists"])
+            }
+            let updated = VoicePreset(
+                id: customPresets[existingIdx].id,
+                name: name,
+                tag: tag,
+                isBuiltIn: false,
+                voiceIsolation: ch.voiceIsolationEnabled,
+                voiceIsolationStrength: ch.voiceIsolationStrength,
+                dsp: ch.dsp,
+                monitorTapMode: ch.monitorTapMode
+            )
+            customPresets[existingIdx] = updated
+            activePresetName = updated.name
+            saveConfiguration()
+            return updated
+        }
+        let slug = name.lowercased().replacingOccurrences(of: " ", with: "-")
+        let preset = VoicePreset(
+            id: "custom-\(slug)-\(UUID().uuidString.prefix(4).lowercased())",
+            name: name,
+            tag: tag,
+            isBuiltIn: false,
+            voiceIsolation: ch.voiceIsolationEnabled,
+            voiceIsolationStrength: ch.voiceIsolationStrength,
+            dsp: ch.dsp,
+            monitorTapMode: ch.monitorTapMode
+        )
+        customPresets.append(preset)
+        activePresetName = preset.name
+        saveConfiguration()
+        return preset
+    }
+
+    @discardableResult
+    public func deleteCustomPreset(named nameOrId: String) -> Bool {
+        let before = customPresets.count
+        customPresets.removeAll {
+            $0.name.caseInsensitiveCompare(nameOrId) == .orderedSame || $0.id == nameOrId
+        }
+        guard customPresets.count != before else { return false }
+        saveConfiguration()
+        return true
+    }
+
+    @discardableResult
+    public func addHardwareChannel(deviceUID: String, inputMode: HardwareInputMode, name: String) -> ChannelModel {
+        let palette = ["#38BDF8", "#34D399", "#FBBF24", "#A78BFA", "#F87171"]
+        let color = palette[channels.count % palette.count]
+        var ch = ChannelModel(
+            id: "hw-\(UUID().uuidString.prefix(8))",
+            name: name,
+            kind: .hardwareInput(deviceUID: deviceUID, inputMode: inputMode),
+            sfSymbol: "mic.fill",
+            accentHex: color
+        )
+        ch.monitorVolume = 0.0
+        ch.mutedMonitor = true
+        ch.streamVolume = 1.0
+        ch.micFXVolume = 1.0
+        ch.linkMonitorStream = false
+        ch.monitorTapMode = .dspOnly
+        channels.append(ch)
+        selectedChannelID = ch.id
+        saveConfiguration()
+        server.broadcastState()
+        let chs = channels, bf = bufferFrames, eng = engine
+        engineQueue.async { [weak self] in
+            eng.syncChannels(chs, bufferFrames: bf)
+            let errs = eng.channelErrors
+            Task { @MainActor [weak self] in
+                self?.channelErrors = errs
+                self?.server.broadcastState()
+            }
+        }
+        return ch
+    }
+
+    public func reorderFXSlots(channelID: String, orderedSlotIDs: [String]) {
+        guard let cIdx = channels.firstIndex(where: { $0.id == channelID }) else { return }
+        var byID = Dictionary(uniqueKeysWithValues: channels[cIdx].fxSlots.map { ($0.id, $0) })
+        var ordered: [FXSlotModel] = []
+        for id in orderedSlotIDs {
+            if let s = byID.removeValue(forKey: id) { ordered.append(s) }
+        }
+        for s in channels[cIdx].fxSlots where byID[s.id] != nil {
+            ordered.append(s)
+        }
+        channels[cIdx].fxSlots = ordered
+        engine.reorderPlugins(channelID: channelID, orderedSlotIDs: ordered.map(\.id))
+        saveConfiguration()
+        server.broadcastState()
+    }
+
+    public func driverStatusSummary() -> [String: Any] {
+        switch driverStatus {
+        case .notInstalled(let bundled):
+            return ["state": "notInstalled", "loaded": false, "bundledVersion": bundled?.display as Any]
+        case .updateAvailable(let installed, let bundled):
+            return ["state": "updateAvailable", "loaded": true, "installedVersion": installed.display, "bundledVersion": bundled.display]
+        case .installedNotLoaded(let version):
+            return ["state": "installedNotLoaded", "loaded": false, "installedVersion": version.display]
+        case .upToDate(let version):
+            return ["state": "upToDate", "loaded": true, "installedVersion": version.display]
+        }
+    }
+
+    public func buildLatencyBreakdownDict(for ch: ChannelModel) -> [String: Any] {
+        let b = engine.latencyBreakdown(forChannel: ch.id, channelModel: ch)
+        return [
+            "channelId": b.channelID,
+            "monitorTapMode": b.monitorTapMode.rawValue,
+            "sampleRate": b.sampleRate,
+            "bufferFrames": b.bufferFrames,
+            "bufferRoundTripMs": b.bufferRoundTripMs,
+            "dspLookaheadMs": b.dspLookaheadMs,
+            "monitorSkippedPlugins": b.monitorSkippedPlugins,
+            "monitorTotalMs": b.monitorTotalMs,
+            "micFXTotalMs": b.micFXTotalMs,
+            "streamTotalMs": b.streamTotalMs,
+            "plugins": b.pluginLatencies.map { p in
+                [
+                    "slotId": p.slotID, "name": p.name, "format": p.format,
+                    "bypassed": p.bypassed, "latencyMs": p.latencyMs, "includedInMonitor": p.includedInMonitor
+                ] as [String: Any]
+            }
+        ]
     }
 
     public func prepareForTermination() {
@@ -333,6 +522,9 @@ public final class AppState: ObservableObject {
         channels[idx].dsp = preset.dsp
         channels[idx].voiceIsolationEnabled = preset.voiceIsolation
         channels[idx].voiceIsolationStrength = preset.voiceIsolationStrength
+        if let tap = preset.monitorTapMode {
+            channels[idx].monitorTapMode = tap
+        }
         activePresetName = preset.name
         channelDidMutate(channels[idx])
     }
@@ -477,7 +669,8 @@ public final class AppState: ObservableObject {
                 mutedMonitor: mic.mutedMonitor,
                 mutedStream: mic.mutedStream,
                 mutedMicFX: mic.mutedMicFX,
-                driverLoaded: driverLoaded
+                driverLoaded: driverLoaded,
+                monitorTapMode: mic.monitorTapMode.rawValue
             )
         )
         let dspSnap = VoiceLabDSPSnapshot(
@@ -679,6 +872,7 @@ public final class AppState: ObservableObject {
             channels: channels,
             monitorOutputUID: monitorOutputUID,
             bufferFrames: bufferFrames,
+            sampleRate: sampleRate,
             monitorMasterVolume: monitorMasterVolume,
             streamMasterVolume: streamMasterVolume,
             micFXMasterVolume: micFXMasterVolume,
@@ -686,7 +880,9 @@ public final class AppState: ObservableObject {
             streamMasterMuted: streamMasterMuted,
             micFXMasterMuted: micFXMasterMuted,
             apiPort: apiPort,
-            activePresetName: activePresetName
+            activePresetName: activePresetName,
+            customPresets: customPresets,
+            preferences: preferences
         )
         if let data = try? JSONEncoder().encode(cfg) {
             try? data.write(to: configURL, options: .atomic)
@@ -701,6 +897,7 @@ public final class AppState: ObservableObject {
         selectedChannelID = cfg.channels[0].id
         monitorOutputUID = cfg.monitorOutputUID
         bufferFrames = cfg.bufferFrames
+        sampleRate = cfg.sampleRate
         monitorMasterVolume = cfg.monitorMasterVolume
         streamMasterVolume = cfg.streamMasterVolume
         micFXMasterVolume = cfg.micFXMasterVolume
@@ -709,6 +906,8 @@ public final class AppState: ObservableObject {
         micFXMasterMuted = cfg.micFXMasterMuted
         apiPort = cfg.apiPort
         activePresetName = cfg.activePresetName
+        customPresets = cfg.customPresets
+        preferences = cfg.preferences
         return true
     }
 
@@ -757,10 +956,26 @@ public final class AppState: ObservableObject {
             sem.wait()
             return result
         }
+
+        server.onGetMCPInfo = { [weak self] in
+            let port = self?.apiPort ?? VoxCoreStorage.defaultControlPort
+            return [
+                "name": "voxcore",
+                "version": VoxCoreStorage.appVersion,
+                "protocol": "mcp-streamable-http",
+                "endpoint": "http://127.0.0.1:\(port)/mcp",
+                "toolCount": VoxCoreMCPServer.toolCount
+            ]
+        }
+
+        server.onMCPRequest = { [weak self] body in
+            guard let self = self else { return nil }
+            return await VoxCoreMCPServer.handleRequest(state: self, body: body)
+        }
         server.start()
     }
 
-    private func buildVoiceLabListResponse() -> [String: Any] {
+    public func buildVoiceLabListResponse() -> [String: Any] {
         let takes = voiceLabStore.loadAllTakes()
         let enc = JSONEncoder()
         enc.dateEncodingStrategy = .iso8601
@@ -791,7 +1006,7 @@ public final class AppState: ObservableObject {
         ]
     }
 
-    private func buildVoiceLabDetailResponse(id: String) -> [String: Any]? {
+    public func buildVoiceLabDetailResponse(id: String) -> [String: Any]? {
         guard let take = voiceLabStore.loadTake(id: id) else { return nil }
         let enc = JSONEncoder()
         enc.dateEncodingStrategy = .iso8601
@@ -809,7 +1024,7 @@ public final class AppState: ObservableObject {
         ]
     }
 
-    private func buildAPISnapshot() -> [String: Any] {
+    public func buildAPISnapshot() -> [String: Any] {
         let monName = outputDevices.first { $0.uid == monitorOutputUID }?.name ?? "Default"
         let liveMeters = engine.readAllMeters()
         let statuses = engine.channelRuntimeStatuses()
@@ -818,11 +1033,15 @@ public final class AppState: ObservableObject {
             "version": VoxCoreStorage.appVersion,
             "buildCommit": VoxCoreStorage.gitCommit,
             "isDevBuild": VoxCoreStorage.isDevBuild,
+            "mcpEndpoint": "http://127.0.0.1:\(apiPort)/mcp",
+            "mcpToolCount": VoxCoreMCPServer.toolCount,
             "recordingsDir": voiceLabStore.directory.path,
             "voiceLabTakeCount": voiceLabTakes.count,
             "activePreset": activePresetName,
-            "presets": SM7BPresets.all.map { $0.name },
+            "presets": allPresets().map { $0.name },
             "driverLoaded": driverLoaded,
+            "driverStatus": driverStatusSummary(),
+            "sampleRate": sampleRate,
             "bufferFrames": bufferFrames,
             "latencyMs": latencyMs,
             "cpuLoadPercent": engine.cpuLoadPercent,
@@ -844,7 +1063,9 @@ public final class AppState: ObservableObject {
                     "id": ch.id,
                     "name": ch.name,
                     "isHardware": ch.kind.isHardware,
+                    "monitorTapMode": ch.monitorTapMode.rawValue,
                     "monitorVolume": ch.monitorVolume,
+                    "monitorGainDb": ch.gainDb(for: .monitor),
                     "streamVolume": ch.streamVolume,
                     "micFXVolume": ch.micFXVolume,
                     "mutedMonitor": ch.mutedMonitor,
@@ -859,6 +1080,13 @@ public final class AppState: ObservableObject {
                     "sourceRunning": st?.sourceRunning ?? false,
                     "ioCallbacks": st?.ioCallbacks ?? 0,
                     "activeBufferFrames": st?.activeBufferFrames ?? 0,
+                    "monitorUnderruns": st?.monitorUnderruns ?? 0,
+                    "monitorOverruns": st?.monitorOverruns ?? 0,
+                    "micFXUnderruns": st?.micFXUnderruns ?? 0,
+                    "micFXOverruns": st?.micFXOverruns ?? 0,
+                    "streamUnderruns": st?.streamUnderruns ?? 0,
+                    "streamOverruns": st?.streamOverruns ?? 0,
+                    "latency": buildLatencyBreakdownDict(for: ch),
                     "inputPeakDb": m.inputPeakL,
                     "outputPeakDb": m.outputPeakL,
                     "rmsDb": m.rmsL,
@@ -984,6 +1212,28 @@ public final class AppState: ObservableObject {
                 return ["ok": true, "state": buildAPISnapshot()]
             }
             return ["ok": false, "error": "Invalid bufferFrames (expected 64, 128, 256, or 512)"]
+
+        case "set_monitor_tap_mode":
+            guard let idx = resolveChannelIndex() else { return ["ok": false] }
+            guard let modeStr = payload["mode"] as? String,
+                  let mode = MonitorTapMode(rawValue: modeStr) else {
+                return ["ok": false, "error": "Invalid mode (expected raw, dspOnly, lowLatencyPlugins, or full)"]
+            }
+            channels[idx].monitorTapMode = mode
+            channelDidMutate(channels[idx])
+            return ["ok": true, "state": buildAPISnapshot()]
+
+        case "set_monitor_gain_db":
+            guard let idx = resolveChannelIndex() else { return ["ok": false] }
+            guard let db = payload["gainDb"] as? Double else {
+                return ["ok": false, "error": "Missing gainDb"]
+            }
+            let prevLink = channels[idx].linkMonitorStream
+            channels[idx].linkMonitorStream = false
+            channels[idx].setGainDb(Float(db), for: .monitor)
+            channels[idx].linkMonitorStream = prevLink
+            channelDidMutate(channels[idx])
+            return ["ok": true, "state": buildAPISnapshot()]
 
         default:
             return ["ok": false, "error": "Unknown action \(action)"]

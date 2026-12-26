@@ -96,11 +96,13 @@ clang -O3 -std=c11 -Wall -Wextra -dynamiclib \
     -o "$drv_dir/Contents/MacOS/VoxCoreAudio" \
     "$root/driver/VoxCoreAudioDriver.c"
 
-echo "build-release: building arm64 release binary ($app_name $version)..."
+echo "build-release: building arm64 release binaries ($app_name $version)..."
 swift build -c release --arch arm64 --scratch-path "$scratch_dir" --product VoxCore
+swift build -c release --arch arm64 --scratch-path "$scratch_dir" --product voxcore-mcp
 
 bin_dir="$(swift build -c release --arch arm64 --scratch-path "$scratch_dir" --show-bin-path)"
 [ -x "$bin_dir/VoxCore" ] || die "missing built VoxCore binary at $bin_dir/VoxCore"
+[ -x "$bin_dir/voxcore-mcp" ] || die "missing built voxcore-mcp binary at $bin_dir/voxcore-mcp"
 
 # Locate Sparkle.framework built by SwiftPM (must be macOS framework with Versions/B/Sparkle)
 sparkle_fw="$(find "$bin_dir" "$scratch_dir/artifacts" -maxdepth 6 -name "Sparkle.framework" -type d 2>/dev/null | grep -E "macos-arm64|Release|release|Sparkle.framework$" | while read -r cand; do
@@ -112,6 +114,7 @@ fi
 [ -n "$sparkle_fw" ] && [ -d "$sparkle_fw" ] || die "could not locate Sparkle.framework"
 
 cp "$bin_dir/VoxCore" "$app/Contents/MacOS/VoxCore"
+cp "$bin_dir/voxcore-mcp" "$app/Contents/MacOS/voxcore-mcp"
 ditto "$sparkle_fw" "$app/Contents/Frameworks/Sparkle.framework"
 ditto "$drv_dir" "$app/Contents/Resources/VoxCoreAudio.driver"
 
@@ -183,6 +186,7 @@ from pathlib import Path
 
 targets = [
     Path(sys.argv[1], "Contents/MacOS/VoxCore"),
+    Path(sys.argv[1], "Contents/MacOS/voxcore-mcp"),
     Path(sys.argv[1], "Contents/Resources/VoxCoreAudio.driver/Contents/MacOS/VoxCoreAudio"),
 ]
 for p in targets:
@@ -223,6 +227,7 @@ else
     [ -d "$sparkle/Versions/B/Updater.app" ] && codesign "${sign_args[@]}" "$sparkle/Versions/B/Updater.app"
     codesign "${sign_args[@]}" "$sparkle"
     codesign "${sign_args[@]}" "$bundled_driver"
+    codesign "${sign_args[@]}" "$app/Contents/MacOS/voxcore-mcp"
     codesign "${sign_args[@]}" --entitlements "$root/Scripts/entitlements.plist" "$app"
     codesign --verify --deep --strict --verbose=2 "$bundled_driver"
     codesign --verify --deep --strict --verbose=2 "$app"

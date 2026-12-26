@@ -18,6 +18,37 @@ private struct VST3StateEnvelope: Codable {
     let controllerBase64: String?
 }
 
+public struct PluginParameterInfo: Codable, Equatable, Identifiable {
+    public let id: UInt64
+    public let identifier: String
+    public let name: String
+    public let value: Double
+    public let minValue: Double
+    public let maxValue: Double
+    public let unit: String
+    public let valueStrings: [String]?
+
+    public init(
+        id: UInt64,
+        identifier: String,
+        name: String,
+        value: Double,
+        minValue: Double,
+        maxValue: Double,
+        unit: String,
+        valueStrings: [String]? = nil
+    ) {
+        self.id = id
+        self.identifier = identifier
+        self.name = name
+        self.value = value
+        self.minValue = minValue
+        self.maxValue = maxValue
+        self.unit = unit
+        self.valueStrings = valueStrings
+    }
+}
+
 /// Real-time lock-free Audio Unit (`.component`) and VST3 (`.vst3`) plugin host.
 /// Supports ALL macOS Audio Units (Elgato Marketplace AUs, standalone Voice Focus AU,
 /// Apple Neural Engine AUSoundIsolation, FabFilter, TDR Nova, etc.) + VST3 plugins,
@@ -32,6 +63,7 @@ public final class HostedPluginInstance {
     // AudioUnit backend
     public private(set) var auUnit: AUAudioUnit?
     private var auRenderBlock: AURenderBlock?
+    private var loadedSampleRate: Double = 48000
     private var sampleTime: Double = 0
     private var auScratchL = [Float](repeating: 0, count: 4096)
     private var auScratchR = [Float](repeating: 0, count: 4096)
@@ -58,6 +90,7 @@ public final class HostedPluginInstance {
     }
 
     public func load(sampleRate: Double = 48000, maxFrames: UInt32 = 1024, stateBase64: String? = nil) async -> Bool {
+        self.loadedSampleRate = sampleRate > 8000 ? sampleRate : 48000
         switch info.format {
         case .audioUnit:
             guard let t = info.componentType,
@@ -202,6 +235,138 @@ public final class HostedPluginInstance {
             kd.withUnsafeBytes { kRaw in
                 _ = vox_vst3_set_state(h, nil, 0, kRaw.bindMemory(to: UInt8.self).baseAddress, kd.count)
             }
+        }
+    }
+
+    public var latencySeconds: Double {
+        if let unit = auUnit {
+            return max(0.0, unit.latency)
+        }
+        if let h = vst3Handle {
+            let samples = Double(vox_vst3_get_latency_samples(h))
+            return max(0.0, samples / max(8000.0, loadedSampleRate))
+        }
+        return 0.0
+    }
+
+    public var latencyMs: Double {
+        latencySeconds * 1000.0
+    }
+
+    public func detailedParameters() -> [PluginParameterInfo] {
+        var list: [PluginParameterInfo] = []
+        switch info.format {
+        case .audioUnit:
+            guard let params = auUnit?.parameterTree?.allParameters else { return list }
+            for p in params {
+                let unitStr = p.unitName ?? ""
+                list.append(PluginParameterInfo(
+                    id: p.address,
+                    identifier: p.identifier,
+                    name: p.displayName.isEmpty ? p.identifier : p.displayName,
+                    value: Double(p.value),
+                    minValue: Double(p.minValue),
+                    maxValue: Double(p.maxValue),
+                    unit: unitStr,
+                    valueStrings: p.valueStrings
+                ))
+            }
+        case .vst3:
+            guard let h = vst3Handle else { return list }
+            let count = Int(vox_vst3_get_parameter_count(h))
+            guard count > 0 else { return list }
+            var titleBuf = [CChar](repeating: 0, count: 256)
+            for i in 0..<min(count, 512) {
+                var id: UInt32 = 0
+                var norm: Double = 0
+                if vox_vst3_get_parameter(h, Int32(i), &id, &titleBuf, titleBuf.count, &norm) {
+                    let name = String(cString: titleBuf)
+                    let display = name.isEmpty ? "Param \(id)" : name
+                    list.append(PluginParameterInfo(
+                        id: UInt64(id),
+                        identifier: "vst3:\(id)",
+                        name: display,
+                        value: norm,
+                        minValue: 0.0,
+                        maxValue: 1.0,
+                        unit: "norm",
+                        valueStrings: nil
+                    ))
+                }
+            }
+        }
+        return list
+    }
+
+    @discardableResult
+    public func setParameter(address: UInt64?, identifierOrName: String?, value: Double) -> PluginParameterInfo? {
+        switch info.format {
+        case .audioUnit:
+            guard let tree = auUnit?.parameterTree else { return nil }
+            let target: AUParameter?
+            if let addr = address, let p = tree.parameter(withAddress: addr) {
+                target = p
+            } else if let key = identifierOrName?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty {
+                let lower = key.lowercased()
+                target = tree.allParameters.first { $0.identifier.lowercased() == lower || $0.displayName.lowercased() == lower }
+                    ?? tree.allParameters.first { $0.displayName.lowercased().contains(lower) || $0.identifier.lowercased().contains(lower) }
+            } else {
+                target = nil
+            }
+            guard let param = target else { return nil }
+            let clamped = max(Double(param.minValue), min(Double(param.maxValue), value))
+            param.value = Float(clamped)
+            return PluginParameterInfo(
+                id: param.address,
+                identifier: param.identifier,
+                name: param.displayName.isEmpty ? param.identifier : param.displayName,
+                value: Double(param.value),
+                minValue: Double(param.minValue),
+                maxValue: Double(param.maxValue),
+                unit: param.unitName ?? "",
+                valueStrings: param.valueStrings
+            )
+
+        case .vst3:
+            guard let h = vst3Handle else { return nil }
+            let all = detailedParameters()
+            let target: PluginParameterInfo?
+            if let addr = address, let match = all.first(where: { $0.id == addr }) {
+                target = match
+            } else if let key = identifierOrName?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty {
+                let lower = key.lowercased()
+                target = all.first { $0.identifier.lowercased() == lower || $0.name.lowercased() == lower }
+                    ?? all.first { $0.name.lowercased().contains(lower) }
+            } else {
+                target = nil
+            }
+            guard let param = target else { return nil }
+            let clamped = max(0.0, min(1.0, value))
+            guard vox_vst3_set_parameter(h, UInt32(param.id), clamped) else { return nil }
+            return PluginParameterInfo(
+                id: param.id,
+                identifier: param.identifier,
+                name: param.name,
+                value: clamped,
+                minValue: 0.0,
+                maxValue: 1.0,
+                unit: "norm",
+                valueStrings: nil
+            )
+        }
+    }
+
+    @MainActor
+    public var isUIOpen: Bool {
+        uiWindow?.isVisible == true
+    }
+
+    @MainActor
+    public func setUIOpen(_ open: Bool) {
+        if open {
+            openUI()
+        } else {
+            closeUI()
         }
     }
 

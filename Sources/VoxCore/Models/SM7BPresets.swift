@@ -1,12 +1,50 @@
 import Foundation
 
-public struct VoicePreset: Identifiable, Equatable {
+public struct VoicePreset: Codable, Identifiable, Equatable {
     public let id: String
     public let name: String
     public let tag: String
+    public let isBuiltIn: Bool
     public let voiceIsolation: Bool
     public let voiceIsolationStrength: Float
     public let dsp: DSPSettingsModel
+    public let monitorTapMode: MonitorTapMode?
+
+    public init(
+        id: String,
+        name: String,
+        tag: String,
+        isBuiltIn: Bool = true,
+        voiceIsolation: Bool,
+        voiceIsolationStrength: Float,
+        dsp: DSPSettingsModel,
+        monitorTapMode: MonitorTapMode? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.tag = tag
+        self.isBuiltIn = isBuiltIn
+        self.voiceIsolation = voiceIsolation
+        self.voiceIsolationStrength = voiceIsolationStrength
+        self.dsp = dsp
+        self.monitorTapMode = monitorTapMode
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, tag, isBuiltIn, voiceIsolation, voiceIsolationStrength, dsp, monitorTapMode
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        tag = try c.decodeIfPresent(String.self, forKey: .tag) ?? "Custom"
+        isBuiltIn = try c.decodeIfPresent(Bool.self, forKey: .isBuiltIn) ?? false
+        voiceIsolation = try c.decodeIfPresent(Bool.self, forKey: .voiceIsolation) ?? false
+        voiceIsolationStrength = try c.decodeIfPresent(Float.self, forKey: .voiceIsolationStrength) ?? 0.65
+        dsp = try c.decode(DSPSettingsModel.self, forKey: .dsp)
+        monitorTapMode = try c.decodeIfPresent(MonitorTapMode.self, forKey: .monitorTapMode)
+    }
 }
 
 public enum SM7BPresets {

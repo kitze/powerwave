@@ -2,12 +2,47 @@ import Foundation
 import CoreAudio
 import CVoxDSP
 
+public struct PluginRuntimeInfo: Equatable {
+    public let slotID: String
+    public let info: AvailablePlugin
+    public let bypassed: Bool
+    public let latencyMs: Double
+    public let parameterCount: Int
+    public let uiOpen: Bool
+}
+
+public struct PluginLatencyEntry: Equatable {
+    public let slotID: String
+    public let name: String
+    public let format: String
+    public let bypassed: Bool
+    public let latencyMs: Double
+    public let includedInMonitor: Bool
+}
+
+public struct ChannelLatencyBreakdown: Equatable {
+    public let channelID: String
+    public let monitorTapMode: MonitorTapMode
+    public let sampleRate: Double
+    public let bufferFrames: UInt32
+    public let bufferRoundTripMs: Double
+    public let dspLookaheadMs: Double
+    public let pluginLatencies: [PluginLatencyEntry]
+    public let monitorSkippedPlugins: [String]
+    public let monitorTotalMs: Double
+    public let micFXTotalMs: Double
+    public let streamTotalMs: Double
+}
+
 /// Per-channel real-time audio runtime state (DSP + Voice Isolation + AU/VST3 Rack + 3 bus ring buffers)
 final class ChannelRuntime {
+    static let lowLatencyPluginThresholdMs: Double = 5.0
+
     let channelID: String
     var model: ChannelModel
 
-    let dsp: OpaquePointer // VoxChannelDSP*
+    let dsp: OpaquePointer // VoxChannelDSP* (main MicFX/Stream path)
+    let monitorDsp: OpaquePointer // VoxChannelDSP* (parallel zero-latency Monitor path when skipping ANE/high-latency plugins)
     let ringMonitor: OpaquePointer // VoxRingBuffer*
     let ringStream: OpaquePointer
     let ringMicFX: OpaquePointer
@@ -30,6 +65,8 @@ final class ChannelRuntime {
     var bufR = [Float](repeating: 0, count: 4096)
     var rawL = [Float](repeating: 0, count: 4096)
     var rawR = [Float](repeating: 0, count: 4096)
+    var monBufL = [Float](repeating: 0, count: 4096)
+    var monBufR = [Float](repeating: 0, count: 4096)
 
     weak var voiceLab: VoiceLabRecorder?
     var isPrimaryMic: Bool = false
@@ -39,8 +76,10 @@ final class ChannelRuntime {
         self.model = model
         self.activeSampleRate = sampleRate
         self.dsp = vox_dsp_create(sampleRate)!
+        self.monitorDsp = vox_dsp_create(sampleRate)!
         var cParams = model.dsp.toCParams()
         vox_dsp_set_params(dsp, &cParams)
+        vox_dsp_set_params(monitorDsp, &cParams)
         self.ringMonitor = vox_ring_create(16384)!
         self.ringStream  = vox_ring_create(16384)!
         self.ringMicFX   = vox_ring_create(16384)!
@@ -49,6 +88,7 @@ final class ChannelRuntime {
     deinit {
         stopSource()
         vox_dsp_destroy(dsp)
+        vox_dsp_destroy(monitorDsp)
         vox_ring_destroy(ringMonitor)
         vox_ring_destroy(ringStream)
         vox_ring_destroy(ringMicFX)
@@ -58,6 +98,7 @@ final class ChannelRuntime {
         self.model = newModel
         var cParams = newModel.dsp.toCParams()
         vox_dsp_set_params(dsp, &cParams)
+        vox_dsp_set_params(monitorDsp, &cParams)
         fxLock.withLock {
             voiceIsolationPlugin?.bypassed = !newModel.voiceIsolationEnabled
             voiceIsolationPlugin?.setFirstParameterNormalized(newModel.voiceIsolationStrength)
@@ -81,8 +122,29 @@ final class ChannelRuntime {
         fxLock.withLock { self.fxInstances = list }
     }
 
+    func reorderFXInstances(slotIDs: [String]) {
+        fxLock.withLock {
+            var byID = Dictionary(uniqueKeysWithValues: fxInstances.map { ($0.slotID, $0) })
+            var ordered: [HostedPluginInstance] = []
+            for id in slotIDs {
+                if let inst = byID.removeValue(forKey: id) {
+                    ordered.append(inst)
+                }
+            }
+            for inst in fxInstances where byID[inst.slotID] != nil {
+                ordered.append(inst)
+            }
+            fxInstances = ordered
+        }
+    }
+
     func fxInstance(forSlotID id: String) -> HostedPluginInstance? {
-        fxLock.withLock { fxInstances.first { $0.slotID == id } }
+        fxLock.withLock {
+            if id == "ane-iso" {
+                return voiceIsolationPlugin
+            }
+            return fxInstances.first { $0.slotID == id }
+        }
     }
 
     func stopSource(resetMeters: Bool = true) {
@@ -100,6 +162,7 @@ final class ChannelRuntime {
         vox_ring_clear(ringMicFX)
         if resetMeters {
             vox_dsp_reset(dsp, activeSampleRate)
+            vox_dsp_reset(monitorDsp, activeSampleRate)
         }
     }
 
@@ -117,7 +180,7 @@ final class ChannelRuntime {
         }
     }
 
-    func startSource(bufferFrames: UInt32) -> String? {
+    func startSource(bufferFrames: UInt32, targetSampleRate: Double = 48000) -> String? {
         stopSource(resetMeters: true)
         maxRingFrames = max(256, bufferFrames * 3)
         switch model.kind {
@@ -127,16 +190,17 @@ final class ChannelRuntime {
                 return "Input device not connected"
             }
             hwDeviceID = dev.objectID
-            let srErr = CoreAudioDevices.setNominalSampleRate(dev.objectID, rate: 48000)
+            let srErr = CoreAudioDevices.setNominalSampleRate(dev.objectID, rate: targetSampleRate)
             let effectiveSR: Double
             if srErr != noErr, let curSR = CoreAudioDevices.currentSampleRate(dev.objectID), curSR > 8000 {
                 effectiveSR = curSR
             } else {
-                effectiveSR = 48000
+                effectiveSR = targetSampleRate
             }
             if abs(effectiveSR - activeSampleRate) > 1.0 {
                 activeSampleRate = effectiveSR
                 vox_dsp_reset(dsp, effectiveSR)
+                vox_dsp_reset(monitorDsp, effectiveSR)
             }
             let appliedFrames = CoreAudioDevices.setBufferFrameSize(dev.objectID, frames: bufferFrames)
             maxRingFrames = max(256, max(bufferFrames, appliedFrames) * 3)
@@ -257,18 +321,35 @@ final class ChannelRuntime {
         guard n > 0, n <= rawL.count else { return }
         ioCallbackCount &+= 1
 
-        if isPrimaryMic, let lab = voiceLab, lab.isRecording {
+        let byteCount = n * MemoryLayout<Float>.size
+        let tapMode = model.monitorTapMode
+        let needRawCopy = (tapMode != .full) || (isPrimaryMic && voiceLab?.isRecording == true)
+        if needRawCopy {
             rawL.withUnsafeMutableBufferPointer { rLPtr in
                 rawR.withUnsafeMutableBufferPointer { rRPtr in
-                    memcpy(rLPtr.baseAddress!, left, n * MemoryLayout<Float>.size)
-                    memcpy(rRPtr.baseAddress!, right, n * MemoryLayout<Float>.size)
+                    memcpy(rLPtr.baseAddress!, left, byteCount)
+                    memcpy(rRPtr.baseAddress!, right, byteCount)
                 }
             }
         }
 
+        var monCaptured = false
+        if tapMode == .raw {
+            rawL.withUnsafeBufferPointer { rLPtr in
+                rawR.withUnsafeBufferPointer { rRPtr in
+                    _ = vox_ring_write(ringMonitor, rLPtr.baseAddress!, rRPtr.baseAddress!, frames)
+                }
+            }
+            monCaptured = true
+        }
+
         // 1. Optional Apple Neural Engine AUSoundIsolation (runs pre-EQ/Comp to strip room noise first!)
+        var isoActive = false
+        var isoLatencyMs: Double = 0
         if fxLock.try() {
             if let iso = voiceIsolationPlugin, !iso.bypassed {
+                isoActive = true
+                isoLatencyMs = iso.latencyMs
                 iso.processStereo(left: left, right: right, frames: frames)
             }
             fxLock.unlock()
@@ -277,9 +358,39 @@ final class ChannelRuntime {
         // 2. Lock-free C11 Studio DSP (HPF 24dB/oct, Gate, 4-band EQ, De-Esser, Comp, ClipGuard Limiter, FFT, LUFS)
         vox_dsp_process_stereo(dsp, left, right, frames)
 
+        // Tap Monitor bus after C11 DSP when skipping plugins or skipping high-latency Voice Isolation
+        if !monCaptured {
+            let skipIsoForMonitor = (tapMode == .dspOnly)
+                || (tapMode == .lowLatencyPlugins && isoActive && isoLatencyMs > Self.lowLatencyPluginThresholdMs)
+            if skipIsoForMonitor {
+                if isoActive {
+                    // Run parallel zero-latency C11 DSP on dry audio so Monitor never gets the 76ms ANE delay
+                    rawL.withUnsafeBufferPointer { rLPtr in
+                        rawR.withUnsafeBufferPointer { rRPtr in
+                            monBufL.withUnsafeMutableBufferPointer { mLPtr in
+                                monBufR.withUnsafeMutableBufferPointer { mRPtr in
+                                    memcpy(mLPtr.baseAddress!, rLPtr.baseAddress!, byteCount)
+                                    memcpy(mRPtr.baseAddress!, rRPtr.baseAddress!, byteCount)
+                                    vox_dsp_process_stereo(monitorDsp, mLPtr.baseAddress!, mRPtr.baseAddress!, frames)
+                                    _ = vox_ring_write(ringMonitor, mLPtr.baseAddress!, mRPtr.baseAddress!, frames)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    _ = vox_ring_write(ringMonitor, left, right, frames)
+                }
+                monCaptured = true
+            }
+        }
+
         // 3. Ordered AU / VST3 Plugin Rack (Elgato Marketplace AUs, standalone Voice Focus AU, FabFilter, etc.)
         if fxLock.try() {
             for plugin in fxInstances where !plugin.bypassed {
+                if tapMode == .lowLatencyPlugins && !monCaptured && plugin.latencyMs > Self.lowLatencyPluginThresholdMs {
+                    _ = vox_ring_write(ringMonitor, left, right, frames)
+                    monCaptured = true
+                }
                 plugin.processStereo(left: left, right: right, frames: frames)
             }
             fxLock.unlock()
@@ -301,7 +412,9 @@ final class ChannelRuntime {
         }
 
         // 4. Fan out to all 3 lock-free mix bus ring buffers (adaptive consumers handle clock drift smoothly — never hard-clear!)
-        _ = vox_ring_write(ringMonitor, left, right, frames)
+        if !monCaptured {
+            _ = vox_ring_write(ringMonitor, left, right, frames)
+        }
         _ = vox_ring_write(ringStream,  left, right, frames)
         _ = vox_ring_write(ringMicFX,   left, right, frames)
     }
@@ -489,6 +602,15 @@ public final class VoxAudioEngine {
         }
     }
 
+    public func setSampleRate(_ rate: Double) {
+        let allowed: [Double] = [44100, 48000, 96000]
+        guard allowed.contains(rate) else { return }
+        self.sampleRate = rate
+        vox_dsp_reset(busMeterMonitor, rate)
+        vox_dsp_reset(busMeterStream, rate)
+        vox_dsp_reset(busMeterMicFX, rate)
+    }
+
     public func syncChannels(_ models: [ChannelModel], bufferFrames: UInt32, forceRestart: Bool = false) {
         let bufferChanged = (self.bufferFrames != bufferFrames)
         self.bufferFrames = bufferFrames
@@ -560,7 +682,7 @@ public final class VoxAudioEngine {
         }
         var errors: [String: String] = [:]
         for (rt, chId) in toStart {
-            if let err = rt.startSource(bufferFrames: bufferFrames) {
+            if let err = rt.startSource(bufferFrames: bufferFrames, targetSampleRate: sampleRate) {
                 errors[chId] = err
             }
         }
@@ -581,7 +703,7 @@ public final class VoxAudioEngine {
         rt.updateParams(model)
 
         if kindChanged {
-            let err = rt.startSource(bufferFrames: bufferFrames)
+            let err = rt.startSource(bufferFrames: bufferFrames, targetSampleRate: sampleRate)
             stateLock.withLock { channelErrors[model.id] = err }
         }
         if isoNeedsLoad {
@@ -622,6 +744,128 @@ public final class VoxAudioEngine {
             inst.unload()
         }
         rt.setFXInstances(rt.fxInstances.filter { $0.slotID != slotID })
+    }
+
+    public func reorderPlugins(channelID: String, orderedSlotIDs: [String]) {
+        guard let rt = stateLock.withLock({ runtimes.first { $0.channelID == channelID } }) else { return }
+        rt.reorderFXInstances(slotIDs: orderedSlotIDs)
+    }
+
+    public func pluginInstance(channelID: String, slotID: String) -> HostedPluginInstance? {
+        guard let rt = stateLock.withLock({ runtimes.first { $0.channelID == channelID } }) else { return nil }
+        return rt.fxInstance(forSlotID: slotID)
+    }
+
+    @MainActor
+    public func pluginRuntimeInfos(forChannel channelID: String) -> [PluginRuntimeInfo] {
+        guard let rt = stateLock.withLock({ runtimes.first { $0.channelID == channelID } }) else { return [] }
+        var out: [PluginRuntimeInfo] = []
+        if let iso = rt.voiceIsolationPlugin {
+            out.append(PluginRuntimeInfo(
+                slotID: iso.slotID,
+                info: iso.info,
+                bypassed: iso.bypassed,
+                latencyMs: iso.latencyMs,
+                parameterCount: iso.detailedParameters().count,
+                uiOpen: iso.isUIOpen
+            ))
+        }
+        for inst in rt.fxInstances {
+            out.append(PluginRuntimeInfo(
+                slotID: inst.slotID,
+                info: inst.info,
+                bypassed: inst.bypassed,
+                latencyMs: inst.latencyMs,
+                parameterCount: inst.detailedParameters().count,
+                uiOpen: inst.isUIOpen
+            ))
+        }
+        return out
+    }
+
+    public func latencyBreakdown(forChannel channelID: String, channelModel: ChannelModel? = nil) -> ChannelLatencyBreakdown {
+        let rt = stateLock.withLock { runtimes.first { $0.channelID == channelID } }
+        let model = channelModel ?? rt?.model
+        let mode = model?.monitorTapMode ?? .dspOnly
+        let sr = rt?.activeSampleRate ?? sampleRate
+        let bf = rt?.activeBufferFrames ?? bufferFrames
+        let roundTripMs = (Double(bf) / max(8000.0, sr)) * 1000.0 * 2.0
+        let dspEnabled = !(model?.dsp.bypassAll ?? true)
+        let limEnabled = (model?.dsp.limiterEnabled ?? false) && dspEnabled
+        let dspLookaheadMs = limEnabled ? 1.0 : 0.0
+
+        var entries: [PluginLatencyEntry] = []
+        var skipped: [String] = []
+        var fullPluginMs: Double = 0
+        var monPluginMs: Double = 0
+        var monStoppedAtHighLat = false
+
+        func record(_ inst: HostedPluginInstance, isIso: Bool) {
+            let active = !inst.bypassed
+            let latMs = active ? inst.latencyMs : 0.0
+            let includedInMon: Bool
+            if !active {
+                includedInMon = false
+            } else {
+                fullPluginMs += latMs
+                switch mode {
+                case .raw, .dspOnly:
+                    includedInMon = false
+                    skipped.append(isIso ? "ANE \(Int(latMs.rounded()))ms" : "\(inst.info.name) \(Int(latMs.rounded()))ms")
+                case .lowLatencyPlugins:
+                    if !monStoppedAtHighLat && latMs <= ChannelRuntime.lowLatencyPluginThresholdMs {
+                        includedInMon = true
+                        monPluginMs += latMs
+                    } else {
+                        monStoppedAtHighLat = true
+                        includedInMon = false
+                        skipped.append(isIso ? "ANE \(Int(latMs.rounded()))ms" : "\(inst.info.name) \(Int(latMs.rounded()))ms")
+                    }
+                case .full:
+                    includedInMon = true
+                    monPluginMs += latMs
+                }
+            }
+            entries.append(PluginLatencyEntry(
+                slotID: inst.slotID,
+                name: inst.info.name,
+                format: inst.info.format.rawValue,
+                bypassed: inst.bypassed,
+                latencyMs: inst.latencyMs,
+                includedInMonitor: includedInMon
+            ))
+        }
+
+        if let iso = rt?.voiceIsolationPlugin {
+            record(iso, isIso: true)
+        } else if let m = model, m.voiceIsolationEnabled {
+            // Estimated Apple AUSoundIsolation latency before async instantiation completes
+            let estMs = 76.35
+            fullPluginMs += estMs
+            let included = (mode == .full)
+            if !included { skipped.append("ANE 76ms") } else { monPluginMs += estMs }
+            entries.append(PluginLatencyEntry(slotID: "ane-iso", name: "AUSoundIsolation (Neural Engine)", format: "AU", bypassed: false, latencyMs: estMs, includedInMonitor: included))
+        }
+
+        if let slots = rt?.fxInstances {
+            for inst in slots { record(inst, isIso: false) }
+        }
+
+        let monTotal = roundTripMs + (mode == .raw ? 0.0 : dspLookaheadMs) + monPluginMs
+        let fullTotal = roundTripMs + dspLookaheadMs + fullPluginMs
+        return ChannelLatencyBreakdown(
+            channelID: channelID,
+            monitorTapMode: mode,
+            sampleRate: sr,
+            bufferFrames: bf,
+            bufferRoundTripMs: roundTripMs,
+            dspLookaheadMs: dspLookaheadMs,
+            pluginLatencies: entries,
+            monitorSkippedPlugins: skipped,
+            monitorTotalMs: monTotal,
+            micFXTotalMs: fullTotal,
+            streamTotalMs: fullTotal
+        )
     }
 
     @MainActor
@@ -919,6 +1163,12 @@ public final class VoxAudioEngine {
         public let ioCallbacks: UInt64
         public let activeBufferFrames: UInt32
         public let sampleRate: Double
+        public let monitorUnderruns: UInt32
+        public let monitorOverruns: UInt32
+        public let micFXUnderruns: UInt32
+        public let micFXOverruns: UInt32
+        public let streamUnderruns: UInt32
+        public let streamOverruns: UInt32
     }
 
     public func channelRuntimeStatuses() -> [String: ChannelRuntimeStatus] {
@@ -936,7 +1186,13 @@ public final class VoxAudioEngine {
                 sourceRunning: running,
                 ioCallbacks: rt.ioCallbackCount,
                 activeBufferFrames: rt.activeBufferFrames,
-                sampleRate: rt.activeSampleRate
+                sampleRate: rt.activeSampleRate,
+                monitorUnderruns: vox_ring_underruns(rt.ringMonitor),
+                monitorOverruns: vox_ring_overruns(rt.ringMonitor),
+                micFXUnderruns: vox_ring_underruns(rt.ringMicFX),
+                micFXOverruns: vox_ring_overruns(rt.ringMicFX),
+                streamUnderruns: vox_ring_underruns(rt.ringStream),
+                streamOverruns: vox_ring_overruns(rt.ringStream)
             )
         }
         return result
@@ -954,6 +1210,13 @@ public final class VoxAudioEngine {
 
     public func activeSampleRate(forChannel channelID: String) -> Double {
         stateLock.withLock { runtimes.first { $0.channelID == channelID }?.activeSampleRate ?? sampleRate }
+    }
+
+    func registerRuntimeForTesting(_ rt: ChannelRuntime) {
+        stateLock.withLock {
+            runtimes.removeAll { $0.channelID == rt.channelID }
+            runtimes.append(rt)
+        }
     }
 
     public var estimatedLatencyMs: Double {

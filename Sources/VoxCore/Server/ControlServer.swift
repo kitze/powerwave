@@ -13,6 +13,8 @@ public final class ControlServer {
     public var onAction: (([String: Any]) -> [String: Any])?
     public var onGetVoiceLabRecordings: (() -> [String: Any])?
     public var onGetVoiceLabRecordingById: ((String) -> [String: Any]?)?
+    public var onGetMCPInfo: (() -> [String: Any])?
+    public var onMCPRequest: ((Data) async -> Data?)?
 
     private var listener: NWListener?
     private let queue = DispatchQueue(label: "com.kitze.voxcore.controlserver")
@@ -150,6 +152,31 @@ public final class ControlServer {
             sendHTTP(conn, status: "204 No Content", json: nil)
             return
         }
+        if cleanPath == "/mcp" {
+            if method == "POST" {
+                guard let handler = onMCPRequest else {
+                    sendHTTP(conn, status: "503 Service Unavailable", json: ["error": "MCP handler unavailable"])
+                    return
+                }
+                Task { [weak self] in
+                    let reply = await handler(body)
+                    guard let self = self else { return }
+                    if let reply = reply {
+                        self.sendRawHTTP(conn, status: "200 OK", contentType: "application/json", body: reply)
+                    } else {
+                        self.sendRawHTTP(conn, status: "202 Accepted", contentType: "application/json", body: Data())
+                    }
+                }
+                return
+            }
+            let info = onGetMCPInfo?() ?? [
+                "name": "voxcore",
+                "protocol": "mcp-streamable-http",
+                "endpoint": "http://127.0.0.1:\(port)/mcp"
+            ]
+            sendHTTP(conn, status: "200 OK", json: info)
+            return
+        }
         if method == "GET" && (cleanPath == "/api/state" || cleanPath == "/health" || cleanPath == "/") {
             let state = onGetState?() ?? ["ok": true]
             sendHTTP(conn, status: "200 OK", json: state)
@@ -190,11 +217,15 @@ public final class ControlServer {
         } else {
             bodyData = Data()
         }
+        sendRawHTTP(conn, status: status, contentType: "application/json", body: bodyData)
+    }
+
+    private func sendRawHTTP(_ conn: NWConnection, status: String, contentType: String, body bodyData: Data) {
         var resp = "HTTP/1.1 \(status)\r\n"
-        resp += "Content-Type: application/json\r\n"
+        resp += "Content-Type: \(contentType)\r\n"
         resp += "Access-Control-Allow-Origin: *\r\n"
         resp += "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-        resp += "Access-Control-Allow-Headers: Content-Type\r\n"
+        resp += "Access-Control-Allow-Headers: Content-Type, Accept, Mcp-Session-Id\r\n"
         resp += "Content-Length: \(bodyData.count)\r\n"
         resp += "Connection: close\r\n\r\n"
         var packet = Data(resp.utf8)

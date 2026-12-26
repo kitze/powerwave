@@ -51,6 +51,7 @@ public struct VoiceLabRoutingSnapshot: Codable, Equatable {
     public let mutedStream: Bool
     public let mutedMicFX: Bool
     public let driverLoaded: Bool
+    public let monitorTapMode: String?
 
     public init(
         monitorVolume: Float,
@@ -59,7 +60,8 @@ public struct VoiceLabRoutingSnapshot: Codable, Equatable {
         mutedMonitor: Bool,
         mutedStream: Bool,
         mutedMicFX: Bool,
-        driverLoaded: Bool
+        driverLoaded: Bool,
+        monitorTapMode: String? = nil
     ) {
         self.monitorVolume = monitorVolume
         self.streamVolume = streamVolume
@@ -68,6 +70,7 @@ public struct VoiceLabRoutingSnapshot: Codable, Equatable {
         self.mutedStream = mutedStream
         self.mutedMicFX = mutedMicFX
         self.driverLoaded = driverLoaded
+        self.monitorTapMode = monitorTapMode
     }
 }
 

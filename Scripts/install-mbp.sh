@@ -58,6 +58,12 @@ if ! mv "$NEW_APP" "$TARGET"; then
     exit 1
 fi
 
+# Install voxcore-mcp symlink into ~/.local/bin
+if [ -x "$TARGET/Contents/MacOS/voxcore-mcp" ]; then
+    mkdir -p "$HOME/.local/bin"
+    ln -sfn "$TARGET/Contents/MacOS/voxcore-mcp" "$HOME/.local/bin/voxcore-mcp"
+fi
+
 # Update Freedeck .sdPlugin copy if Freedeck Plugins dir exists
 SD_BUNDLED="$TARGET/Contents/Resources/com.kitze.voxcore.sdPlugin"
 SD_DEST="$HOME/Library/Application Support/Freedeck/Plugins/com.kitze.voxcore.sdPlugin"

@@ -90,7 +90,25 @@ public struct SettingsSheet: View {
                 }
 
                 HStack {
-                    Text("Buffer Size (48 kHz)")
+                    Text("Sample Rate")
+                        .font(.system(size: 11))
+                        .foregroundColor(Theme.text1)
+                    Spacer()
+                    Picker("", selection: Binding(
+                        get: { state.sampleRate },
+                        set: { state.setSampleRate($0) }
+                    )) {
+                        Text("44.1 kHz").tag(44100.0)
+                        Text("48 kHz").tag(48000.0)
+                        Text("96 kHz").tag(96000.0)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(width: 240)
+                }
+
+                HStack {
+                    Text("Buffer Size")
                         .font(.system(size: 11))
                         .foregroundColor(Theme.text1)
                     Spacer()
@@ -168,6 +186,9 @@ public struct SettingsSheet: View {
                         Text("Freedeck .sdPlugin: \(DriverInstaller.isFreedeckPluginInstalled ? "Installed in ~/Library/Application Support/Freedeck/Plugins" : "Not found")")
                             .font(.system(size: 11))
                             .foregroundColor(Theme.text1)
+                        Text("MCP: http://127.0.0.1:\(state.apiPort)/mcp · voxcore-mcp (\(VoxCoreMCPServer.toolCount) tools)")
+                            .font(Theme.mono10)
+                            .foregroundColor(Theme.cyan)
                         Text("Connected WebSocket clients: \(state.wsClientsCount) · Version \(VoxCoreStorage.appVersion) (\(String(VoxCoreStorage.gitCommit.prefix(7))))")
                             .font(Theme.mono10)
                             .foregroundColor(Theme.text2)
@@ -178,6 +199,30 @@ public struct SettingsSheet: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                }
+            }
+
+            // Preferences
+            ModuleCard(title: "PREFERENCES", accent: Theme.emerald) {
+                HStack(spacing: 16) {
+                    Toggle("Launch at Login", isOn: Binding(
+                        get: { state.preferences.launchAtLogin },
+                        set: { state.setLaunchAtLogin($0) }
+                    ))
+                    .toggleStyle(.checkbox)
+                    .font(.system(size: 11))
+                    .foregroundColor(Theme.text0)
+
+                    if !VoxCoreStorage.isDevBuild {
+                        Toggle("Auto-check Updates", isOn: Binding(
+                            get: { state.preferences.autoCheckUpdates },
+                            set: { state.setAutoCheckUpdates($0) }
+                        ))
+                        .toggleStyle(.checkbox)
+                        .font(.system(size: 11))
+                        .foregroundColor(Theme.text0)
+                    }
+                    Spacer()
                 }
             }
 

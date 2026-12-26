@@ -7,7 +7,8 @@ Native macOS Swift 6 / C11 / C++17 audio studio & mixer replacing Elgato Wave Li
 - `Sources/CVST3Host/` — Minimal self-contained C++17 VST3 ABI host (scanning, stereo Float32 processing, `IBStream` component/controller state persistence, `IEditController` parameter enumeration, native `NSView` UI embedding).
 - `Sources/VoxCore/` (`VoxCoreCore` library target) — CoreAudio device/reconnect manager, native macOS Process Taps, AU/VST3 plugin host (`AUSoundIsolation` busses enabled + `0..100` wet/dry calibration + `fullState` persistence), Voice Lab 24-bit WAV recorder/analyzer/store/history UI, local HTTP/WebSocket control server, HAL driver installer/version checker, SwiftUI console.
 - `Sources/VoxCoreApp/` (`VoxCore` executable target) — `@main` app entry point & Sparkle 2 `AppUpdater` (gated OFF in `DEBUG` and Dev builds).
-- `Tests/VoxCoreTests/` — Unit tests for DSP, Voice Lab WAV/BS.1770/history/diff, persistence/storage/driver status, and `AUSoundIsolation`.
+- `Sources/VoxCoreMCP/` (`voxcore-mcp` executable target) — stdio-to-HTTP JSON-RPC 2.0 MCP bridge proxying to `http://127.0.0.1:<port>/mcp`.
+- `Tests/VoxCoreTests/` — Unit tests for DSP (including adaptive clock-drift ring + zipper-free de-esser), monitor tap modes, 42-tool MCP server, Voice Lab WAV/BS.1770/history/diff, persistence/storage/driver status, and `AUSoundIsolation`.
 - `driver/` — CoreAudio `AudioServerPlugIn` HAL virtual audio driver (`VoxCore MicFX` & `VoxCore Stream`).
 - `freedeck-plugin/` — Stream Deck / Freedeck `.sdPlugin` (`ws://127.0.0.1:48955`) and reference Swift client.
 
@@ -26,11 +27,13 @@ Native macOS Swift 6 / C11 / C++17 audio studio & mixer replacing Elgato Wave Li
   - `processed.wav` (24-bit stereo PCM, post-DSP + AU/VST3)
   - `snapshot.json` (hardware, routing, full DSP params, plugin chain + readable params + state blobs, raw/processed Peak/dBTP/RMS/Integrated & Momentary LUFS/Floor/SNR/Sub-70Hz%, `hardwareVerdict`)
 - Top-level `index.json` summarizes all takes and self-heals on load.
-- Local HTTP API (`127.0.0.1:48955` Stable / `48956` Dev):
+- Local HTTP & Streamable HTTP MCP API (`127.0.0.1:48955` Stable / `48956` Dev):
   - `GET /api/state`
   - `GET /api/voice-lab/recordings`
   - `GET /api/voice-lab/recordings/:id`
   - `POST /api/action`
+  - `GET /mcp` & `POST /mcp` (42-tool 100%-coverage MCP server, also exposed via `voxcore-mcp` stdio shim symlinked into `~/.local/bin/voxcore-mcp`)
+- Per-channel **Monitor Tap Mode** (`raw`, `dspOnly`, `lowLatencyPlugins` ≤5 ms, `full`) + independent Monitor volume/mute let wireless headphone monitoring skip high-latency plugins like `AUSoundIsolation` (76 ms) while `VoxCore MicFX` & `VoxCore Stream` keep the full chain.
 
 ## Build, Test & Packaging (Mac Studio Only)
 - Run tests: `swift test`

@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 #include <algorithm>
+#include <mutex>
 
 namespace vst3 {
 
@@ -196,6 +197,18 @@ static const TUID IID_IBStream = {
     (int8_t)0x9B,(int8_t)0x6B,(int8_t)0xF9,(int8_t)0x90,
     (int8_t)0x1E,(int8_t)0xE3,(int8_t)0x3E,(int8_t)0x9B
 };
+static const TUID IID_IParamValueQueue = {
+    (int8_t)0x01,(int8_t)0x26,(int8_t)0x3A,(int8_t)0x18,
+    (int8_t)0xED,(int8_t)0x07,(int8_t)0x4F,(int8_t)0x6F,
+    (int8_t)0x98,(int8_t)0xC9,(int8_t)0xD3,(int8_t)0x56,
+    (int8_t)0x46,(int8_t)0x86,(int8_t)0xF9,(int8_t)0xBA
+};
+static const TUID IID_IParameterChanges = {
+    (int8_t)0xA4,(int8_t)0x77,(int8_t)0x96,(int8_t)0x63,
+    (int8_t)0x0B,(int8_t)0xB6,(int8_t)0x4A,(int8_t)0x56,
+    (int8_t)0xB4,(int8_t)0x43,(int8_t)0x84,(int8_t)0xA8,
+    (int8_t)0x46,(int8_t)0x6F,(int8_t)0xEC,(int8_t)0x9D
+};
 static const TUID IID_FUnknown = {
     0x00,0x00,0x00,0x00, 0x00,0x00,0x00,0x00,
     (int8_t)0xC0,0x00,0x00,0x00, 0x00,0x00,0x00,0x46
@@ -269,6 +282,86 @@ public:
     }
 };
 
+struct IParamValueQueue : public FUnknown {
+    virtual uint32 getParameterId() = 0;
+    virtual int32 getPointCount() = 0;
+    virtual tresult getPoint(int32 index, int32 &sampleOffset, double &value) = 0;
+    virtual tresult addPoint(int32 sampleOffset, double value, int32 &index) = 0;
+};
+
+struct IParameterChanges : public FUnknown {
+    virtual int32 getParameterCount() = 0;
+    virtual IParamValueQueue *getParameterData(int32 index) = 0;
+    virtual IParamValueQueue *addParameterData(const uint32 &id, int32 &index) = 0;
+};
+
+struct SimpleParamValueQueue : public IParamValueQueue {
+    uint32 paramId = 0;
+    double value = 0.0;
+    uint32 refs = 1;
+
+    tresult queryInterface(const TUID _iid, void **obj) override {
+        if (memcmp(_iid, IID_FUnknown, 16) == 0 || memcmp(_iid, IID_IParamValueQueue, 16) == 0) {
+            *obj = static_cast<IParamValueQueue *>(this);
+            addRef();
+            return kResultOk;
+        }
+        *obj = nullptr;
+        return -1;
+    }
+    uint32 addRef() override { return ++refs; }
+    uint32 release() override { return refs > 0 ? --refs : 0; }
+    uint32 getParameterId() override { return paramId; }
+    int32 getPointCount() override { return 1; }
+    tresult getPoint(int32 index, int32 &sampleOffset, double &outVal) override {
+        if (index != 0) return -1;
+        sampleOffset = 0;
+        outVal = value;
+        return kResultOk;
+    }
+    tresult addPoint(int32 sampleOffset, double inVal, int32 &index) override {
+        (void)sampleOffset;
+        value = inVal;
+        index = 0;
+        return kResultOk;
+    }
+};
+
+struct SimpleParameterChanges : public IParameterChanges {
+    std::vector<SimpleParamValueQueue> queues;
+    uint32 refs = 1;
+
+    tresult queryInterface(const TUID _iid, void **obj) override {
+        if (memcmp(_iid, IID_FUnknown, 16) == 0 || memcmp(_iid, IID_IParameterChanges, 16) == 0) {
+            *obj = static_cast<IParameterChanges *>(this);
+            addRef();
+            return kResultOk;
+        }
+        *obj = nullptr;
+        return -1;
+    }
+    uint32 addRef() override { return ++refs; }
+    uint32 release() override { return refs > 0 ? --refs : 0; }
+    int32 getParameterCount() override { return static_cast<int32>(queues.size()); }
+    IParamValueQueue *getParameterData(int32 index) override {
+        if (index < 0 || index >= static_cast<int32>(queues.size())) return nullptr;
+        return &queues[static_cast<size_t>(index)];
+    }
+    IParamValueQueue *addParameterData(const uint32 &id, int32 &index) override {
+        for (size_t i = 0; i < queues.size(); i++) {
+            if (queues[i].paramId == id) {
+                index = static_cast<int32>(i);
+                return &queues[i];
+            }
+        }
+        SimpleParamValueQueue q;
+        q.paramId = id;
+        queues.push_back(q);
+        index = static_cast<int32>(queues.size() - 1);
+        return &queues.back();
+    }
+};
+
 static void utf16_to_utf8(const char16 *src, int max_units, char *dst, size_t dst_cap) {
     if (!dst || dst_cap == 0) return;
     size_t out = 0;
@@ -339,6 +432,8 @@ struct VoxVST3Instance {
     bool controllerIsComponent = false;
     vst3::IPlugView *view = nullptr;
     vst3::MinimalHostContext hostCtx;
+    std::mutex paramMutex;
+    std::vector<std::pair<uint32_t, double>> pendingParams;
 };
 
 static CFBundleRef load_vst3_bundle(const char *bundle_path, vst3::IPluginFactory **out_factory, vst3::BundleExitFn *out_exit) {
@@ -496,6 +591,24 @@ extern "C" void vox_vst3_process(VoxVST3Instance *inst, float *left, float *righ
     outBus.silenceFlags = 0;
     outBus.channelBuffers32 = ptrs;
 
+    vst3::SimpleParameterChanges paramChanges;
+    {
+        if (inst->paramMutex.try_lock()) {
+            if (!inst->pendingParams.empty()) {
+                for (const auto &kv : inst->pendingParams) {
+                    int32_t idx = 0;
+                    auto *q = paramChanges.addParameterData(kv.first, idx);
+                    if (q) {
+                        int32_t pIdx = 0;
+                        q->addPoint(0, kv.second, pIdx);
+                    }
+                }
+                inst->pendingParams.clear();
+            }
+            inst->paramMutex.unlock();
+        }
+    }
+
     vst3::ProcessData data{};
     data.processMode = 0;
     data.symbolicSampleSize = 0;
@@ -504,7 +617,13 @@ extern "C" void vox_vst3_process(VoxVST3Instance *inst, float *left, float *righ
     data.numOutputs = 1;
     data.inputs = &inBus;
     data.outputs = &outBus;
+    data.inputParameterChanges = paramChanges.queues.empty() ? nullptr : &paramChanges;
     inst->processor->process(data);
+}
+
+extern "C" uint32_t vox_vst3_get_latency_samples(VoxVST3Instance *inst) {
+    if (!inst || !inst->processor) return 0;
+    return inst->processor->getLatencySamples();
 }
 
 static bool copy_stream_to_malloc(const vst3::MemoryBStream &stream, uint8_t **out_data, size_t *out_len) {
@@ -585,6 +704,23 @@ extern "C" bool vox_vst3_get_parameter(VoxVST3Instance *inst,
     }
     if (out_normalized) *out_normalized = inst->controller->getParamNormalized(info.id);
     return true;
+}
+
+extern "C" bool vox_vst3_set_parameter(VoxVST3Instance *inst, uint32_t param_id, double normalized) {
+    if (!inst) return false;
+    double clamped = std::max(0.0, std::min(1.0, normalized));
+    bool ok = false;
+    if (inst->controller) {
+        if (inst->controller->setParamNormalized(param_id, clamped) == vst3::kResultOk) {
+            ok = true;
+        }
+    }
+    if (inst->processor) {
+        std::lock_guard<std::mutex> guard(inst->paramMutex);
+        inst->pendingParams.emplace_back(param_id, clamped);
+        ok = true;
+    }
+    return ok;
 }
 
 extern "C" bool vox_vst3_attach_view(VoxVST3Instance *inst, void *nsview_ptr, int *out_width, int *out_height) {

@@ -107,6 +107,10 @@ public struct VoiceStudioView: View {
 
                 neuralAndPresetStrip
 
+                if channel.kind.isHardware {
+                    selfMonitoringCard
+                }
+
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
                     inputAndHPFCard
                     noiseGateCard
@@ -237,7 +241,7 @@ public struct VoiceStudioView: View {
             Spacer()
 
             Menu {
-                ForEach(SM7BPresets.all) { p in
+                ForEach(state.allPresets()) { p in
                     Button("\(p.name)  [\(p.tag)]") {
                         state.applyPreset(p, toChannelID: channel.id)
                     }
@@ -260,6 +264,84 @@ public struct VoiceStudioView: View {
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
+        }
+    }
+
+    private var selfMonitoringCard: some View {
+        let breakdown = state.engine.latencyBreakdown(forChannel: channel.id, channelModel: channel)
+        let monGainStr = channel.monitorVolume <= 0.001 ? "-∞ dB" : String(format: "%+.1f dB", ChannelModel.linearToDb(channel.monitorVolume))
+        return ModuleCard(
+            title: "SELF-MONITORING (INDEPENDENT OF MICFX / STREAM)",
+            accent: Theme.cyan,
+            badge: String(format: "MON %.1fms · MFX %.1fms", breakdown.monitorTotalMs, breakdown.micFXTotalMs)
+        ) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Picker("", selection: Binding(
+                        get: { channel.monitorTapMode },
+                        set: {
+                            channel.monitorTapMode = $0
+                            state.channelDidMutate(channel)
+                        }
+                    )) {
+                        ForEach(MonitorTapMode.allCases) { mode in
+                            Text(mode.label).tag(mode)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .controlSize(.small)
+
+                    if !breakdown.monitorSkippedPlugins.isEmpty {
+                        Text("Skips: \(breakdown.monitorSkippedPlugins.joined(separator: ", "))")
+                            .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                            .foregroundColor(Theme.amber)
+                            .lineLimit(1)
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    Button(action: {
+                        channel.mutedMonitor.toggle()
+                        state.channelDidMutate(channel)
+                    }) {
+                        HStack(spacing: 4) {
+                            Image(systemName: channel.mutedMonitor ? "speaker.slash.fill" : "headphones")
+                                .font(.system(size: 10))
+                            Text(channel.mutedMonitor ? "MON MUTED" : "MON ON")
+                                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        }
+                        .foregroundColor(channel.mutedMonitor ? Theme.bg0 : Theme.cyan)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(channel.mutedMonitor ? Theme.coral : Theme.cyan.opacity(0.14))
+                        .cornerRadius(5)
+                    }
+                    .buttonStyle(.plain)
+
+                    Slider(
+                        value: Binding(
+                            get: { Double(channel.monitorVolume) },
+                            set: {
+                                let prevLink = channel.linkMonitorStream
+                                channel.linkMonitorStream = false
+                                channel.monitorVolume = Float($0)
+                                channel.linkMonitorStream = prevLink
+                                state.channelDidMutate(channel)
+                            }
+                        ),
+                        in: 0.0...1.5
+                    )
+                    .tint(channel.mutedMonitor ? Theme.text2 : Theme.cyan)
+                    .controlSize(.mini)
+
+                    Text("\(Int((channel.monitorVolume * 100).rounded()))% (\(monGainStr))")
+                        .font(Theme.mono10)
+                        .foregroundColor(Theme.text0)
+                        .monospacedDigit()
+                        .frame(width: 96, alignment: .trailing)
+                }
+            }
         }
     }
 

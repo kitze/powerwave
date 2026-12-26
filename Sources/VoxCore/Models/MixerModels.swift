@@ -1,6 +1,42 @@
 import Foundation
 import CVoxDSP
 
+public enum MonitorTapMode: String, Codable, CaseIterable, Identifiable {
+    case raw = "raw"
+    case dspOnly = "dspOnly"
+    case lowLatencyPlugins = "lowLatencyPlugins"
+    case full = "full"
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .raw:               return "Raw"
+        case .dspOnly:           return "DSP Only"
+        case .lowLatencyPlugins: return "≤5ms FX"
+        case .full:              return "Full Chain"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .raw:               return "RAW"
+        case .dspOnly:           return "DSP"
+        case .lowLatencyPlugins: return "≤5m"
+        case .full:              return "FULL"
+        }
+    }
+
+    public var detail: String {
+        switch self {
+        case .raw:               return "Pre-DSP straight from interface (~2ms)"
+        case .dspOnly:           return "C11 DSP only, skips all plugins (~4ms)"
+        case .lowLatencyPlugins: return "C11 DSP + plugins ≤5ms (skips ANE 76ms)"
+        case .full:              return "Full chain including Voice Isolation"
+        }
+    }
+}
+
 public enum BusID: String, Codable, CaseIterable, Identifiable {
     case monitor
     case stream
@@ -214,6 +250,7 @@ public struct ChannelModel: Codable, Identifiable, Equatable {
     public var mutedStream: Bool = false
     public var mutedMicFX: Bool = false
     public var solo: Bool = false
+    public var monitorTapMode: MonitorTapMode = .dspOnly
 
     // Apple Neural Engine Voice Isolation (AUSoundIsolation)
     public var voiceIsolationEnabled: Bool = false
@@ -221,6 +258,68 @@ public struct ChannelModel: Codable, Identifiable, Equatable {
 
     public var dsp: DSPSettingsModel = DSPSettingsModel()
     public var fxSlots: [FXSlotModel] = []
+
+    public init(
+        id: String,
+        name: String,
+        kind: ChannelKind,
+        sfSymbol: String,
+        accentHex: String
+    ) {
+        self.id = id
+        self.name = name
+        self.kind = kind
+        self.sfSymbol = sfSymbol
+        self.accentHex = accentHex
+        self.monitorTapMode = kind.isHardware ? .dspOnly : .full
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, kind, sfSymbol, accentHex
+        case monitorVolume, streamVolume, micFXVolume, linkMonitorStream
+        case mutedMonitor, mutedStream, mutedMicFX, solo, monitorTapMode
+        case voiceIsolationEnabled, voiceIsolationStrength
+        case dsp, fxSlots
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        kind = try c.decode(ChannelKind.self, forKey: .kind)
+        sfSymbol = try c.decode(String.self, forKey: .sfSymbol)
+        accentHex = try c.decode(String.self, forKey: .accentHex)
+        monitorVolume = try c.decodeIfPresent(Float.self, forKey: .monitorVolume) ?? 1.0
+        streamVolume = try c.decodeIfPresent(Float.self, forKey: .streamVolume) ?? 1.0
+        micFXVolume = try c.decodeIfPresent(Float.self, forKey: .micFXVolume) ?? 0.0
+        linkMonitorStream = try c.decodeIfPresent(Bool.self, forKey: .linkMonitorStream) ?? false
+        mutedMonitor = try c.decodeIfPresent(Bool.self, forKey: .mutedMonitor) ?? false
+        mutedStream = try c.decodeIfPresent(Bool.self, forKey: .mutedStream) ?? false
+        mutedMicFX = try c.decodeIfPresent(Bool.self, forKey: .mutedMicFX) ?? false
+        solo = try c.decodeIfPresent(Bool.self, forKey: .solo) ?? false
+        monitorTapMode = try c.decodeIfPresent(MonitorTapMode.self, forKey: .monitorTapMode) ?? (kind.isHardware ? .dspOnly : .full)
+        voiceIsolationEnabled = try c.decodeIfPresent(Bool.self, forKey: .voiceIsolationEnabled) ?? false
+        voiceIsolationStrength = try c.decodeIfPresent(Float.self, forKey: .voiceIsolationStrength) ?? 0.65
+        dsp = try c.decodeIfPresent(DSPSettingsModel.self, forKey: .dsp) ?? DSPSettingsModel()
+        fxSlots = try c.decodeIfPresent([FXSlotModel].self, forKey: .fxSlots) ?? []
+    }
+
+    public static func linearToDb(_ v: Float) -> Float {
+        v <= 0.0001 ? -96.0 : 20.0 * log10f(v)
+    }
+
+    public static func dbToLinear(_ db: Float) -> Float {
+        if db <= -60.0 { return 0.0 }
+        return max(0.0, min(1.5, powf(10.0, db / 20.0)))
+    }
+
+    public func gainDb(for bus: BusID) -> Float {
+        Self.linearToDb(volume(for: bus))
+    }
+
+    public mutating func setGainDb(_ db: Float, for bus: BusID) {
+        setVolume(Self.dbToLinear(db), for: bus)
+    }
 
     public func volume(for bus: BusID) -> Float {
         switch bus {
@@ -300,10 +399,21 @@ public struct MeterData: Equatable {
     }
 }
 
+public struct AppPreferences: Codable, Equatable {
+    public var launchAtLogin: Bool
+    public var autoCheckUpdates: Bool
+
+    public init(launchAtLogin: Bool = false, autoCheckUpdates: Bool = true) {
+        self.launchAtLogin = launchAtLogin
+        self.autoCheckUpdates = autoCheckUpdates
+    }
+}
+
 public struct AppConfiguration: Codable {
     public var channels: [ChannelModel]
     public var monitorOutputUID: String
     public var bufferFrames: UInt32
+    public var sampleRate: Double
     public var monitorMasterVolume: Float
     public var streamMasterVolume: Float
     public var micFXMasterVolume: Float
@@ -312,4 +422,63 @@ public struct AppConfiguration: Codable {
     public var micFXMasterMuted: Bool
     public var apiPort: UInt16
     public var activePresetName: String
+    public var customPresets: [VoicePreset]
+    public var preferences: AppPreferences
+
+    public init(
+        channels: [ChannelModel],
+        monitorOutputUID: String,
+        bufferFrames: UInt32,
+        sampleRate: Double = 48000,
+        monitorMasterVolume: Float,
+        streamMasterVolume: Float,
+        micFXMasterVolume: Float,
+        monitorMasterMuted: Bool,
+        streamMasterMuted: Bool,
+        micFXMasterMuted: Bool,
+        apiPort: UInt16,
+        activePresetName: String,
+        customPresets: [VoicePreset] = [],
+        preferences: AppPreferences = AppPreferences()
+    ) {
+        self.channels = channels
+        self.monitorOutputUID = monitorOutputUID
+        self.bufferFrames = bufferFrames
+        self.sampleRate = sampleRate
+        self.monitorMasterVolume = monitorMasterVolume
+        self.streamMasterVolume = streamMasterVolume
+        self.micFXMasterVolume = micFXMasterVolume
+        self.monitorMasterMuted = monitorMasterMuted
+        self.streamMasterMuted = streamMasterMuted
+        self.micFXMasterMuted = micFXMasterMuted
+        self.apiPort = apiPort
+        self.activePresetName = activePresetName
+        self.customPresets = customPresets
+        self.preferences = preferences
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case channels, monitorOutputUID, bufferFrames, sampleRate
+        case monitorMasterVolume, streamMasterVolume, micFXMasterVolume
+        case monitorMasterMuted, streamMasterMuted, micFXMasterMuted
+        case apiPort, activePresetName, customPresets, preferences
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        channels = try c.decode([ChannelModel].self, forKey: .channels)
+        monitorOutputUID = try c.decode(String.self, forKey: .monitorOutputUID)
+        bufferFrames = try c.decode(UInt32.self, forKey: .bufferFrames)
+        sampleRate = try c.decodeIfPresent(Double.self, forKey: .sampleRate) ?? 48000
+        monitorMasterVolume = try c.decode(Float.self, forKey: .monitorMasterVolume)
+        streamMasterVolume = try c.decode(Float.self, forKey: .streamMasterVolume)
+        micFXMasterVolume = try c.decode(Float.self, forKey: .micFXMasterVolume)
+        monitorMasterMuted = try c.decode(Bool.self, forKey: .monitorMasterMuted)
+        streamMasterMuted = try c.decode(Bool.self, forKey: .streamMasterMuted)
+        micFXMasterMuted = try c.decode(Bool.self, forKey: .micFXMasterMuted)
+        apiPort = try c.decode(UInt16.self, forKey: .apiPort)
+        activePresetName = try c.decode(String.self, forKey: .activePresetName)
+        customPresets = try c.decodeIfPresent([VoicePreset].self, forKey: .customPresets) ?? []
+        preferences = try c.decodeIfPresent(AppPreferences.self, forKey: .preferences) ?? AppPreferences()
+    }
 }

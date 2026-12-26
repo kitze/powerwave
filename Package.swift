@@ -8,7 +8,8 @@ let package = Package(
     ],
     products: [
         .library(name: "VoxCoreCore", targets: ["VoxCoreCore"]),
-        .executable(name: "VoxCore", targets: ["VoxCoreApp"])
+        .executable(name: "VoxCore", targets: ["VoxCoreApp"]),
+        .executable(name: "voxcore-mcp", targets: ["VoxCoreMCP"])
     ],
     dependencies: [
         .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.7.0")
@@ -67,6 +68,14 @@ let package = Package(
             ],
             linkerSettings: [
                 .unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"])
+            ]
+        ),
+        .executableTarget(
+            name: "VoxCoreMCP",
+            dependencies: [],
+            path: "Sources/VoxCoreMCP",
+            swiftSettings: [
+                .swiftLanguageMode(.v5)
             ]
         ),
         .testTarget(

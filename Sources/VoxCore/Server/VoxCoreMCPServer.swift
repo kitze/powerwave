@@ -1,0 +1,1028 @@
+import Foundation
+
+/// Full-coverage Streamable HTTP JSON-RPC 2.0 MCP server for VoxCore (42 tools).
+/// Exposes every device, routing, monitor tap mode, C11 DSP, AU/VST3 plugin parameter,
+/// preset CRUD, Voice Lab take history, preference, and HAL driver control live.
+public enum VoxCoreMCPServer {
+    public static var toolCount: Int { toolDefinitions().count }
+
+    @MainActor
+    public static func handleRequest(state: AppState, body: Data) async -> Data? {
+        guard let req = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+              let method = req["method"] as? String else {
+            return makeJSONRPCError(id: NSNull(), code: -32700, message: "Parse error")
+        }
+
+        let id = req["id"]
+        let params = (req["params"] as? [String: Any]) ?? [:]
+
+        // JSON-RPC notifications carry no `id`
+        if id == nil {
+            return nil
+        }
+
+        switch method {
+        case "initialize":
+            let clientProto = (params["protocolVersion"] as? String) ?? "2025-03-26"
+            let result: [String: Any] = [
+                "protocolVersion": clientProto,
+                "capabilities": [
+                    "tools": ["listChanged": false]
+                ],
+                "serverInfo": [
+                    "name": "voxcore",
+                    "version": VoxCoreStorage.appVersion
+                ]
+            ]
+            return makeJSONRPCResult(id: id!, result: result)
+
+        case "ping":
+            return makeJSONRPCResult(id: id!, result: [:])
+
+        case "tools/list":
+            return makeJSONRPCResult(id: id!, result: ["tools": toolDefinitions()])
+
+        case "tools/call":
+            let toolName = (params["name"] as? String) ?? ""
+            let args = (params["arguments"] as? [String: Any]) ?? [:]
+            let (text, isError) = await executeTool(state: state, name: toolName, args: args)
+            return makeJSONRPCResult(id: id!, result: [
+                "content": [["type": "text", "text": text]],
+                "isError": isError
+            ])
+
+        default:
+            return makeJSONRPCError(id: id!, code: -32601, message: "Method not found: \(method)")
+        }
+    }
+
+    // MARK: - Tool Dispatch
+
+    @MainActor
+    private static func executeTool(state: AppState, name: String, args: [String: Any]) async -> (String, Bool) {
+        func jsonString(_ obj: Any) -> String {
+            guard JSONSerialization.isValidJSONObject(obj),
+                  let d = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]),
+                  let s = String(data: d, encoding: .utf8) else {
+                return "{\"ok\":true}"
+            }
+            return s
+        }
+        func ok(_ obj: Any) -> (String, Bool) { (jsonString(obj), false) }
+        func fail(_ msg: String) -> (String, Bool) { (jsonString(["error": msg]), true) }
+
+        func doubleArg(_ key: String) -> Double? {
+            if let d = args[key] as? Double { return d }
+            if let i = args[key] as? Int { return Double(i) }
+            if let f = args[key] as? Float { return Double(f) }
+            if let n = args[key] as? NSNumber { return n.doubleValue }
+            return nil
+        }
+        func intArg(_ key: String) -> Int? {
+            if let i = args[key] as? Int { return i }
+            if let d = args[key] as? Double { return Int(d) }
+            if let n = args[key] as? NSNumber { return n.intValue }
+            return nil
+        }
+        func boolArg(_ key: String) -> Bool? {
+            if let b = args[key] as? Bool { return b }
+            return nil
+        }
+        func strArg(_ key: String) -> String? {
+            args[key] as? String
+        }
+        func resolveChannelIndex() -> Int? {
+            if let cid = strArg("channelId"), !cid.isEmpty {
+                return state.channels.firstIndex {
+                    $0.id == cid || $0.name.caseInsensitiveCompare(cid) == .orderedSame
+                }
+            }
+            return state.channels.firstIndex { $0.kind.isHardware } ?? (state.channels.isEmpty ? nil : 0)
+        }
+        func resolveInputMode(_ raw: String) -> HardwareInputMode? {
+            let lower = raw.lowercased()
+            switch lower {
+            case "monoch1", "ch1", "1", "in1", "in 1": return .monoCh1
+            case "monoch2", "ch2", "2", "in2", "in 2": return .monoCh2
+            case "monoch3", "ch3", "3", "in3", "in 3", "line3", "dbx": return .monoCh3
+            case "monoch4", "ch4", "4", "in4", "in 4", "line4": return .monoCh4
+            case "stereo12", "1-2", "12": return .stereo12
+            case "stereo34", "3-4", "34": return .stereo34
+            default:
+                return HardwareInputMode.allCases.first {
+                    $0.rawValue.lowercased() == lower || $0.shortName.lowercased() == lower
+                }
+            }
+        }
+        func resolveMonitorTapMode(_ raw: String) -> MonitorTapMode? {
+            switch raw.lowercased() {
+            case "raw": return .raw
+            case "dsponly", "dsp_only", "dsp": return .dspOnly
+            case "lowlatencyplugins", "low_latency_plugins", "lowlatency", "low": return .lowLatencyPlugins
+            case "full": return .full
+            default: return nil
+            }
+        }
+        func encodeCodable<T: Encodable>(_ value: T) -> Any {
+            let enc = JSONEncoder()
+            enc.dateEncodingStrategy = .iso8601
+            guard let data = try? enc.encode(value),
+                  let obj = try? JSONSerialization.jsonObject(with: data) else { return [:] }
+            return obj
+        }
+
+        switch name {
+        // 1. State & Telemetry
+        case "get_state":
+            return ok(state.buildAPISnapshot())
+
+        case "get_meters":
+            let includeSpec = boolArg("includeSpectrum") ?? false
+            let live = state.engine.readAllMeters()
+            let statuses = state.engine.channelRuntimeStatuses()
+            var chOut: [String: Any] = [:]
+            for (cid, m) in live.channels {
+                let st = statuses[cid]
+                var d: [String: Any] = [
+                    "inputPeakL": m.inputPeakL, "inputPeakR": m.inputPeakR,
+                    "outputPeakL": m.outputPeakL, "outputPeakR": m.outputPeakR,
+                    "rmsL": m.rmsL, "rmsR": m.rmsR, "lufs": m.lufs,
+                    "gateGR": m.gateGR, "deesserGR": m.deesserGR,
+                    "compGR": m.compGR, "limiterGR": m.limiterGR,
+                    "clipped": m.clipped,
+                    "ioCallbacks": st?.ioCallbacks ?? 0,
+                    "monitorUnderruns": st?.monitorUnderruns ?? 0,
+                    "monitorOverruns": st?.monitorOverruns ?? 0,
+                    "micFXUnderruns": st?.micFXUnderruns ?? 0,
+                    "micFXOverruns": st?.micFXOverruns ?? 0,
+                    "streamUnderruns": st?.streamUnderruns ?? 0,
+                    "streamOverruns": st?.streamOverruns ?? 0
+                ]
+                if includeSpec { d["spectrumDb"] = m.spectrum }
+                chOut[cid] = d
+            }
+            var busOut: [String: Any] = [:]
+            for (bus, m) in live.buses {
+                busOut[bus.rawValue] = [
+                    "outputPeakL": m.outputPeakL, "outputPeakR": m.outputPeakR,
+                    "rmsL": m.rmsL, "rmsR": m.rmsR, "lufs": m.lufs, "clipped": m.clipped
+                ]
+            }
+            return ok([
+                "cpuLoadPercent": state.engine.cpuLoadPercent,
+                "xrunCount": state.engine.xrunCount,
+                "channels": chOut,
+                "buses": busOut
+            ])
+
+        case "list_devices":
+            state.refreshDevices()
+            func mapDev(_ d: CoreAudioDeviceInfo) -> [String: Any] {
+                [
+                    "uid": d.uid, "name": d.name, "manufacturer": d.manufacturer,
+                    "inputChannels": d.inputChannels, "outputChannels": d.outputChannels,
+                    "sampleRate": d.sampleRate, "isVirtual": d.isVirtual
+                ]
+            }
+            return ok([
+                "inputs": state.inputDevices.map(mapDev),
+                "outputs": state.outputDevices.map(mapDev),
+                "monitorOutputUID": state.monitorOutputUID,
+                "driverLoaded": state.driverLoaded,
+                "driverStatus": state.driverStatusSummary()
+            ])
+
+        case "list_running_apps":
+            let apps = CoreAudioDevices.runningAppsForTapping().map { a in
+                ["bundleID": a.bundleID, "name": a.name, "pid": a.pid, "isActiveAudio": a.isActiveAudio] as [String: Any]
+            }
+            return ok(["apps": apps])
+
+        case "get_latency_breakdown":
+            guard let idx = resolveChannelIndex() else { return fail("No channel found") }
+            let ch = state.channels[idx]
+            return ok(state.buildLatencyBreakdownDict(for: ch))
+
+        // 2. Hardware Engine & Routing
+        case "set_monitor_output":
+            state.refreshDevices()
+            let targetUID: String?
+            if let uid = strArg("deviceUID"), !uid.isEmpty {
+                targetUID = uid
+            } else if let name = strArg("deviceName"), !name.isEmpty {
+                targetUID = state.outputDevices.first { $0.name.localizedCaseInsensitiveContains(name) }?.uid
+            } else {
+                return fail("Provide deviceUID or deviceName")
+            }
+            guard let uid = targetUID, state.outputDevices.contains(where: { $0.uid == uid }) else {
+                return fail("Output device not found")
+            }
+            state.setMonitorOutput(uid)
+            return ok(["ok": true, "monitorOutputUID": uid, "monitorOutputName": state.outputDevices.first { $0.uid == uid }?.name ?? ""])
+
+        case "set_buffer_frames":
+            guard let frames = intArg("bufferFrames"), [64, 128, 256, 512].contains(frames) else {
+                return fail("bufferFrames must be 64, 128, 256, or 512")
+            }
+            state.setBufferFrames(UInt32(frames))
+            return ok(["ok": true, "bufferFrames": frames, "latencyMs": state.latencyMs])
+
+        case "set_sample_rate":
+            guard let sr = doubleArg("sampleRate"), [44100.0, 48000.0, 96000.0].contains(sr) else {
+                return fail("sampleRate must be 44100, 48000, or 96000")
+            }
+            state.setSampleRate(sr)
+            return ok(["ok": true, "sampleRate": sr])
+
+        case "refresh_devices":
+            state.refreshDevicesAndReconnect()
+            return ok(["ok": true, "state": state.buildAPISnapshot()])
+
+        case "set_master_bus":
+            guard let busStr = strArg("bus"), let bus = BusID(rawValue: busStr) else {
+                return fail("bus must be monitor, stream, or micFX")
+            }
+            let vol: Float?
+            if let v = doubleArg("volume") {
+                vol = max(0, min(1.5, Float(v)))
+            } else if let db = doubleArg("gainDb") {
+                vol = ChannelModel.dbToLinear(Float(db))
+            } else {
+                vol = nil
+            }
+            let muted = boolArg("muted")
+            switch bus {
+            case .monitor:
+                if let v = vol { state.monitorMasterVolume = v }
+                if let m = muted { state.monitorMasterMuted = m }
+            case .stream:
+                if let v = vol { state.streamMasterVolume = v }
+                if let m = muted { state.streamMasterMuted = m }
+            case .micFX:
+                if let v = vol { state.micFXMasterVolume = v }
+                if let m = muted { state.micFXMasterMuted = m }
+            }
+            state.mastersDidMutate()
+            return ok(["ok": true, "bus": bus.rawValue, "state": state.buildAPISnapshot()["masters"] ?? [:]])
+
+        // 3. Channels & Monitor Tap Mode
+        case "add_channel":
+            let kindStr = (strArg("kind") ?? "").lowercased()
+            if kindStr == "hardware" {
+                state.refreshDevices()
+                let dev: CoreAudioDeviceInfo?
+                if let uid = strArg("deviceUID"), !uid.isEmpty {
+                    dev = state.inputDevices.first { $0.uid == uid }
+                } else if let dname = strArg("deviceName"), !dname.isEmpty {
+                    dev = state.inputDevices.first { $0.name.localizedCaseInsensitiveContains(dname) }
+                } else {
+                    dev = state.inputDevices.first
+                }
+                guard let chosen = dev else { return fail("Input device not found") }
+                let mode = strArg("inputMode").flatMap(resolveInputMode) ?? .monoCh1
+                let ch = state.addHardwareChannel(deviceUID: chosen.uid, inputMode: mode, name: strArg("name") ?? chosen.name)
+                return ok(["ok": true, "channelId": ch.id, "name": ch.name])
+            } else if kindStr == "apptap" || kindStr == "app_tap" || kindStr == "app" {
+                guard let bundleID = strArg("bundleID"), !bundleID.isEmpty else {
+                    return fail("bundleID is required for appTap channel")
+                }
+                let appName = strArg("appName") ?? strArg("name") ?? bundleID
+                state.addAppTapChannel(bundleID: bundleID, appName: appName)
+                let added = state.channels.first {
+                    if case .appTap(let b, _) = $0.kind { return b == bundleID }
+                    return false
+                }
+                return ok(["ok": true, "channelId": added?.id ?? "", "name": added?.name ?? appName])
+            }
+            return fail("kind must be 'hardware' or 'appTap'")
+
+        case "remove_channel":
+            guard let cid = strArg("channelId"), !cid.isEmpty else { return fail("channelId is required") }
+            guard state.channels.count > 1 else { return fail("Cannot remove the last channel") }
+            guard state.channels.contains(where: { $0.id == cid }) else { return fail("Channel not found: \(cid)") }
+            state.removeChannel(cid)
+            return ok(["ok": true, "removed": cid])
+
+        case "update_channel_routing":
+            guard let idx = resolveChannelIndex() else { return fail("Channel not found") }
+            var ch = state.channels[idx]
+            if let n = strArg("name"), !n.isEmpty { ch.name = n }
+            if let link = boolArg("linkMonitorStream") { ch.linkMonitorStream = link }
+            if let solo = boolArg("solo") { ch.solo = solo }
+            if case .hardwareInput(let curUID, let curMode) = ch.kind {
+                var newUID = curUID
+                var newMode = curMode
+                if let u = strArg("deviceUID"), !u.isEmpty { newUID = u }
+                else if let dn = strArg("deviceName"), !dn.isEmpty {
+                    state.refreshDevices()
+                    guard let d = state.inputDevices.first(where: { $0.name.localizedCaseInsensitiveContains(dn) }) else {
+                        return fail("Input device not found: \(dn)")
+                    }
+                    newUID = d.uid
+                }
+                if let ms = strArg("inputMode") {
+                    guard let parsed = resolveInputMode(ms) else { return fail("Invalid inputMode: \(ms)") }
+                    newMode = parsed
+                }
+                ch.kind = .hardwareInput(deviceUID: newUID, inputMode: newMode)
+            }
+            state.channelDidMutate(ch)
+            return ok(["ok": true, "channelId": ch.id, "name": ch.name])
+
+        case "set_channel_mix":
+            guard let idx = resolveChannelIndex() else { return fail("Channel not found") }
+            var ch = state.channels[idx]
+            if let link = boolArg("linkMonitorStream") { ch.linkMonitorStream = link }
+            if let v = doubleArg("monitorVolume") { ch.setVolume(Float(v), for: .monitor) }
+            if let db = doubleArg("monitorGainDb") {
+                let prevLink = ch.linkMonitorStream
+                if prevLink && doubleArg("streamGainDb") == nil && doubleArg("streamVolume") == nil {
+                    ch.linkMonitorStream = false
+                    ch.setGainDb(Float(db), for: .monitor)
+                    ch.linkMonitorStream = prevLink
+                } else {
+                    ch.setGainDb(Float(db), for: .monitor)
+                }
+            }
+            if let v = doubleArg("streamVolume") { ch.setVolume(Float(v), for: .stream) }
+            if let db = doubleArg("streamGainDb") { ch.setGainDb(Float(db), for: .stream) }
+            if let v = doubleArg("micFXVolume") { ch.setVolume(Float(v), for: .micFX) }
+            if let db = doubleArg("micFXGainDb") { ch.setGainDb(Float(db), for: .micFX) }
+            if let m = boolArg("mutedMonitor") { ch.mutedMonitor = m }
+            if let m = boolArg("mutedStream") { ch.mutedStream = m }
+            if let m = boolArg("mutedMicFX") { ch.mutedMicFX = m }
+            if let s = boolArg("solo") { ch.solo = s }
+            if let modeStr = strArg("monitorTapMode") {
+                guard let mode = resolveMonitorTapMode(modeStr) else { return fail("Invalid monitorTapMode: \(modeStr)") }
+                ch.monitorTapMode = mode
+            }
+            state.channelDidMutate(ch)
+            return ok([
+                "ok": true,
+                "channelId": ch.id,
+                "monitorTapMode": ch.monitorTapMode.rawValue,
+                "monitorVolume": ch.monitorVolume,
+                "monitorGainDb": ch.gainDb(for: .monitor),
+                "mutedMonitor": ch.mutedMonitor,
+                "streamVolume": ch.streamVolume,
+                "streamGainDb": ch.gainDb(for: .stream),
+                "mutedStream": ch.mutedStream,
+                "micFXVolume": ch.micFXVolume,
+                "micFXGainDb": ch.gainDb(for: .micFX),
+                "mutedMicFX": ch.mutedMicFX,
+                "solo": ch.solo
+            ])
+
+        case "set_monitor_tap_mode":
+            guard let idx = resolveChannelIndex() else { return fail("Channel not found") }
+            guard let modeStr = strArg("mode"), let mode = resolveMonitorTapMode(modeStr) else {
+                return fail("mode must be raw, dspOnly, lowLatencyPlugins, or full")
+            }
+            var ch = state.channels[idx]
+            ch.monitorTapMode = mode
+            if let v = doubleArg("monitorVolume") {
+                let prevLink = ch.linkMonitorStream
+                ch.linkMonitorStream = false
+                ch.setVolume(Float(v), for: .monitor)
+                ch.linkMonitorStream = prevLink
+            }
+            if let db = doubleArg("monitorGainDb") {
+                let prevLink = ch.linkMonitorStream
+                ch.linkMonitorStream = false
+                ch.setGainDb(Float(db), for: .monitor)
+                ch.linkMonitorStream = prevLink
+            }
+            if let m = boolArg("mutedMonitor") { ch.mutedMonitor = m }
+            state.channelDidMutate(ch)
+            return ok([
+                "ok": true,
+                "channelId": ch.id,
+                "monitorTapMode": ch.monitorTapMode.rawValue,
+                "monitorVolume": ch.monitorVolume,
+                "monitorGainDb": ch.gainDb(for: .monitor),
+                "mutedMonitor": ch.mutedMonitor,
+                "latency": state.buildLatencyBreakdownDict(for: ch)
+            ])
+
+        // 4. Full C11 DSP
+        case "get_dsp":
+            guard let idx = resolveChannelIndex() else { return fail("Channel not found") }
+            let ch = state.channels[idx]
+            return ok([
+                "channelId": ch.id,
+                "activePreset": state.activePresetName,
+                "voiceIsolationEnabled": ch.voiceIsolationEnabled,
+                "voiceIsolationStrength": ch.voiceIsolationStrength,
+                "monitorTapMode": ch.monitorTapMode.rawValue,
+                "dsp": encodeCodable(ch.dsp)
+            ])
+
+        case "set_dsp":
+            guard let idx = resolveChannelIndex() else { return fail("Channel not found") }
+            var ch = state.channels[idx]
+            if let b = boolArg("bypassAll") { ch.dsp.bypassAll = b }
+            if let g = doubleArg("inputGainDb") { ch.dsp.inputGainDb = max(-12, min(24, Float(g))) }
+            if let b = boolArg("phaseInvert") { ch.dsp.phaseInvert = b }
+            if let b = boolArg("voiceIsolationEnabled") { ch.voiceIsolationEnabled = b }
+            if let s = doubleArg("voiceIsolationStrength") { ch.voiceIsolationStrength = max(0, min(1, Float(s))) }
+
+            if let b = boolArg("hpfEnabled") { ch.dsp.hpfEnabled = b }
+            if let f = doubleArg("hpfFreqHz") { ch.dsp.hpfFreqHz = max(20, min(250, Float(f))) }
+
+            if let b = boolArg("gateEnabled") { ch.dsp.gateEnabled = b }
+            if let v = doubleArg("gateThresholdDb") { ch.dsp.gateThresholdDb = max(-80, min(-10, Float(v))) }
+            if let v = doubleArg("gateRatio") { ch.dsp.gateRatio = max(1.5, min(20, Float(v))) }
+            if let v = doubleArg("gateRangeDb") { ch.dsp.gateRangeDb = max(-60, min(0, Float(v))) }
+            if let v = doubleArg("gateAttackMs") { ch.dsp.gateAttackMs = max(0.5, min(30, Float(v))) }
+            if let v = doubleArg("gateHoldMs") { ch.dsp.gateHoldMs = max(10, min(500, Float(v))) }
+            if let v = doubleArg("gateReleaseMs") { ch.dsp.gateReleaseMs = max(20, min(800, Float(v))) }
+
+            if let b = boolArg("eqEnabled") { ch.dsp.eqEnabled = b }
+            if let bands = args["eqBands"] as? [[String: Any]] {
+                for bandDict in bands {
+                    guard let bid = (bandDict["id"] as? Int) ?? (bandDict["index"] as? Int),
+                          bid >= 0, bid < ch.dsp.eqBands.count else { continue }
+                    if let en = bandDict["enabled"] as? Bool { ch.dsp.eqBands[bid].enabled = en }
+                    if let f = bandDict["freqHz"] as? Double { ch.dsp.eqBands[bid].freqHz = max(20, min(20000, Float(f))) }
+                    else if let f = bandDict["freqHz"] as? Int { ch.dsp.eqBands[bid].freqHz = max(20, min(20000, Float(f))) }
+                    if let g = bandDict["gainDb"] as? Double { ch.dsp.eqBands[bid].gainDb = max(-18, min(18, Float(g))) }
+                    else if let g = bandDict["gainDb"] as? Int { ch.dsp.eqBands[bid].gainDb = max(-18, min(18, Float(g))) }
+                    if let q = bandDict["q"] as? Double { ch.dsp.eqBands[bid].q = max(0.2, min(18, Float(q))) }
+                    if let t = bandDict["type"] as? String {
+                        switch t.lowercased() {
+                        case "lowshelf", "low_shelf": ch.dsp.eqBands[bid].type = .lowShelf
+                        case "peak", "bell": ch.dsp.eqBands[bid].type = .peak
+                        case "highshelf", "high_shelf": ch.dsp.eqBands[bid].type = .highShelf
+                        default: break
+                        }
+                    }
+                }
+            }
+
+            if let b = boolArg("deesserEnabled") { ch.dsp.deesserEnabled = b }
+            if let v = doubleArg("deesserFreqHz") { ch.dsp.deesserFreqHz = max(4000, min(10000, Float(v))) }
+            if let v = doubleArg("deesserThresholdDb") { ch.dsp.deesserThresholdDb = max(-45, min(-5, Float(v))) }
+            if let v = doubleArg("deesserMaxCutDb") { ch.dsp.deesserMaxCutDb = max(0, min(18, Float(v))) }
+
+            if let b = boolArg("compEnabled") { ch.dsp.compEnabled = b }
+            if let v = doubleArg("compThresholdDb") { ch.dsp.compThresholdDb = max(-40, min(0, Float(v))) }
+            if let v = doubleArg("compRatio") { ch.dsp.compRatio = max(1, min(20, Float(v))) }
+            if let v = doubleArg("compKneeDb") { ch.dsp.compKneeDb = max(0, min(18, Float(v))) }
+            if let v = doubleArg("compAttackMs") { ch.dsp.compAttackMs = max(0.5, min(100, Float(v))) }
+            if let v = doubleArg("compReleaseMs") { ch.dsp.compReleaseMs = max(20, min(1000, Float(v))) }
+            if let v = doubleArg("compMakeupDb") { ch.dsp.compMakeupDb = max(-6, min(24, Float(v))) }
+
+            if let b = boolArg("limiterEnabled") { ch.dsp.limiterEnabled = b }
+            if let v = doubleArg("limiterCeilingDb") { ch.dsp.limiterCeilingDb = max(-6, min(-0.1, Float(v))) }
+            if let v = doubleArg("limiterReleaseMs") { ch.dsp.limiterReleaseMs = max(20, min(300, Float(v))) }
+
+            state.channelDidMutate(ch)
+            return ok([
+                "ok": true,
+                "channelId": ch.id,
+                "voiceIsolationEnabled": ch.voiceIsolationEnabled,
+                "voiceIsolationStrength": ch.voiceIsolationStrength,
+                "dsp": encodeCodable(ch.dsp)
+            ])
+
+        // 5. AU & VST3 Plugins
+        case "list_available_plugins":
+            if boolArg("rescan") == true { state.rescanPlugins() }
+            let query = strArg("query")?.lowercased()
+            let fmt = strArg("format")?.uppercased()
+            let filtered = state.availablePlugins.filter { p in
+                if let fmt = fmt, !fmt.isEmpty, p.format.rawValue.uppercased() != fmt { return false }
+                if let q = query, !q.isEmpty {
+                    return p.name.localizedCaseInsensitiveContains(q)
+                        || p.vendor.localizedCaseInsensitiveContains(q)
+                        || p.id.localizedCaseInsensitiveContains(q)
+                }
+                return true
+            }
+            return ok([
+                "count": filtered.count,
+                "plugins": filtered.map {
+                    ["id": $0.id, "name": $0.name, "vendor": $0.vendor, "format": $0.format.rawValue] as [String: Any]
+                }
+            ])
+
+        case "list_channel_plugins":
+            guard let idx = resolveChannelIndex() else { return fail("Channel not found") }
+            let ch = state.channels[idx]
+            let runtime = state.engine.pluginRuntimeInfos(forChannel: ch.id)
+            return ok([
+                "channelId": ch.id,
+                "voiceIsolationEnabled": ch.voiceIsolationEnabled,
+                "voiceIsolationStrength": ch.voiceIsolationStrength,
+                "plugins": runtime.map { r in
+                    [
+                        "slotId": r.slotID,
+                        "pluginId": r.info.id,
+                        "name": r.info.name,
+                        "vendor": r.info.vendor,
+                        "format": r.info.format.rawValue,
+                        "bypassed": r.bypassed,
+                        "latencyMs": r.latencyMs,
+                        "parameterCount": r.parameterCount,
+                        "uiOpen": r.uiOpen
+                    ] as [String: Any]
+                }
+            ])
+
+        case "add_plugin":
+            guard let idx = resolveChannelIndex() else { return fail("Channel not found") }
+            let ch = state.channels[idx]
+            let target: AvailablePlugin?
+            if let pid = strArg("pluginId"), !pid.isEmpty {
+                target = (pid == "au:aufx:vois:appl" ? PluginScanner.appleSoundIsolationPlugin() : nil)
+                    ?? state.availablePlugins.first { $0.id == pid }
+            } else if let q = strArg("query"), !q.isEmpty {
+                target = state.availablePlugins.first { $0.name.localizedCaseInsensitiveContains(q) || $0.vendor.localizedCaseInsensitiveContains(q) }
+            } else {
+                return fail("Provide pluginId or query")
+            }
+            guard let plugin = target else { return fail("Plugin not found") }
+            let slot = FXSlotModel(plugin: plugin, bypassed: false)
+            state.channels[idx].fxSlots.append(slot)
+            let okLoaded = await state.engine.addPlugin(plugin, toChannel: ch.id, slotID: slot.id)
+            state.saveConfiguration()
+            return ok(["ok": okLoaded, "channelId": ch.id, "slotId": slot.id, "pluginName": plugin.name])
+
+        case "remove_plugin":
+            guard let idx = resolveChannelIndex() else { return fail("Channel not found") }
+            guard let slotID = strArg("slotId"), !slotID.isEmpty else { return fail("slotId is required") }
+            let ch = state.channels[idx]
+            state.removeFXSlot(channelID: ch.id, slotID: slotID)
+            return ok(["ok": true, "channelId": ch.id, "removedSlotId": slotID])
+
+        case "reorder_plugins":
+            guard let idx = resolveChannelIndex() else { return fail("Channel not found") }
+            guard let slotIds = args["slotIds"] as? [String], !slotIds.isEmpty else { return fail("slotIds array is required") }
+            let ch = state.channels[idx]
+            state.reorderFXSlots(channelID: ch.id, orderedSlotIDs: slotIds)
+            return ok(["ok": true, "channelId": ch.id, "slotIds": state.channels[idx].fxSlots.map(\.id)])
+
+        case "set_plugin_bypass":
+            guard let idx = resolveChannelIndex() else { return fail("Channel not found") }
+            guard let slotID = strArg("slotId"), let bypassed = boolArg("bypassed") else {
+                return fail("slotId and bypassed are required")
+            }
+            var ch = state.channels[idx]
+            if slotID == "ane-iso" {
+                ch.voiceIsolationEnabled = !bypassed
+                state.channelDidMutate(ch)
+                return ok(["ok": true, "slotId": slotID, "bypassed": bypassed])
+            }
+            guard let sIdx = ch.fxSlots.firstIndex(where: { $0.id == slotID }) else {
+                return fail("Slot not found: \(slotID)")
+            }
+            ch.fxSlots[sIdx].bypassed = bypassed
+            state.channelDidMutate(ch)
+            return ok(["ok": true, "slotId": slotID, "bypassed": bypassed])
+
+        case "get_plugin_parameters":
+            guard let idx = resolveChannelIndex() else { return fail("Channel not found") }
+            guard let slotID = strArg("slotId"), !slotID.isEmpty else { return fail("slotId is required") }
+            let ch = state.channels[idx]
+            guard let inst = state.engine.pluginInstance(channelID: ch.id, slotID: slotID) else {
+                return fail("Plugin slot not loaded: \(slotID)")
+            }
+            return ok([
+                "channelId": ch.id,
+                "slotId": slotID,
+                "name": inst.info.name,
+                "latencyMs": inst.latencyMs,
+                "parameters": encodeCodable(inst.detailedParameters())
+            ])
+
+        case "set_plugin_parameter":
+            guard let idx = resolveChannelIndex() else { return fail("Channel not found") }
+            guard let slotID = strArg("slotId"), let val = doubleArg("value") else {
+                return fail("slotId and value are required")
+            }
+            let ch = state.channels[idx]
+            guard let inst = state.engine.pluginInstance(channelID: ch.id, slotID: slotID) else {
+                return fail("Plugin slot not loaded: \(slotID)")
+            }
+            let addr = intArg("address").map { UInt64(max(0, $0)) }
+            guard let updated = inst.setParameter(address: addr, identifierOrName: strArg("parameter"), value: val) else {
+                return fail("Parameter not found on slot \(slotID)")
+            }
+            if slotID == "ane-iso" && updated.id == 0 {
+                state.channels[idx].voiceIsolationStrength = Float(max(0, min(1, updated.value / max(1, updated.maxValue))))
+            }
+            state.saveConfiguration()
+            return ok(["ok": true, "slotId": slotID, "parameter": encodeCodable(updated)])
+
+        case "toggle_plugin_ui":
+            guard let idx = resolveChannelIndex() else { return fail("Channel not found") }
+            guard let slotID = strArg("slotId"), let open = boolArg("open") else {
+                return fail("slotId and open are required")
+            }
+            let ch = state.channels[idx]
+            guard let inst = state.engine.pluginInstance(channelID: ch.id, slotID: slotID) else {
+                return fail("Plugin slot not loaded: \(slotID)")
+            }
+            inst.setUIOpen(open)
+            return ok(["ok": true, "slotId": slotID, "open": open])
+
+        // 6. Presets CRUD
+        case "list_presets":
+            return ok([
+                "activePreset": state.activePresetName,
+                "presets": state.allPresets().map { p in
+                    [
+                        "id": p.id, "name": p.name, "tag": p.tag, "isBuiltIn": p.isBuiltIn,
+                        "voiceIsolation": p.voiceIsolation, "voiceIsolationStrength": p.voiceIsolationStrength,
+                        "monitorTapMode": p.monitorTapMode?.rawValue as Any
+                    ] as [String: Any]
+                }
+            ])
+
+        case "load_preset":
+            guard let idx = resolveChannelIndex() else { return fail("Channel not found") }
+            guard let nameOrId = strArg("preset"), !nameOrId.isEmpty else { return fail("preset is required") }
+            guard let preset = state.findPreset(named: nameOrId) else { return fail("Preset not found: \(nameOrId)") }
+            state.applyPreset(preset, toChannelID: state.channels[idx].id)
+            return ok(["ok": true, "activePreset": preset.name, "channelId": state.channels[idx].id])
+
+        case "save_preset":
+            guard let idx = resolveChannelIndex() else { return fail("Channel not found") }
+            guard let pName = strArg("name")?.trimmingCharacters(in: .whitespacesAndNewlines), !pName.isEmpty else {
+                return fail("name is required")
+            }
+            let overwrite = boolArg("overwrite") ?? true
+            let tag = strArg("tag") ?? "Custom"
+            do {
+                let saved = try state.saveCustomPreset(name: pName, tag: tag, fromChannelID: state.channels[idx].id, overwrite: overwrite)
+                return ok(["ok": true, "preset": encodeCodable(saved)])
+            } catch {
+                return fail(error.localizedDescription)
+            }
+
+        case "delete_preset":
+            guard let nameOrId = strArg("preset"), !nameOrId.isEmpty else { return fail("preset is required") }
+            guard state.deleteCustomPreset(named: nameOrId) else {
+                return fail("Custom preset not found (built-in presets cannot be deleted): \(nameOrId)")
+            }
+            return ok(["ok": true, "deleted": nameOrId])
+
+        // 7. Voice Lab Full Control
+        case "voice_lab_start_recording":
+            let dur = doubleArg("durationSeconds") ?? state.voiceLabDurationSeconds
+            state.voiceLabDurationSeconds = max(1.0, min(15.0, dur))
+            if !state.isVoiceLabRecording {
+                state.toggleVoiceLabRecord()
+            }
+            return ok(["ok": true, "recording": state.isVoiceLabRecording, "durationSeconds": state.voiceLabDurationSeconds])
+
+        case "voice_lab_stop_recording":
+            if state.isVoiceLabRecording {
+                state.toggleVoiceLabRecord()
+            }
+            if let latest = state.voiceLabTakes.first {
+                return ok(["ok": true, "recording": false, "takeId": latest.id, "folderPath": latest.folderURL.path, "metrics": encodeCodable(latest.snapshot.metrics)])
+            }
+            return ok(["ok": true, "recording": false, "message": state.voiceLabStatusMessage ?? "No active take captured"])
+
+        case "voice_lab_list_recordings":
+            return ok(state.buildVoiceLabListResponse())
+
+        case "voice_lab_get_recording":
+            guard let rawId = strArg("id"), !rawId.isEmpty else { return fail("id is required") }
+            let targetId = rawId == "latest" ? (state.voiceLabTakes.first?.id ?? "") : rawId
+            guard let detail = state.buildVoiceLabDetailResponse(id: targetId) else {
+                return fail("Recording not found: \(rawId)")
+            }
+            return ok(detail)
+
+        case "voice_lab_update_recording":
+            guard let id = strArg("id"), let existing = state.voiceLabStore.loadTake(id: id) else {
+                return fail("Recording not found")
+            }
+            let newLabel = strArg("label") ?? existing.snapshot.label
+            let newNotes = strArg("notes") ?? existing.snapshot.notes
+            state.updateVoiceLabTakeMetadata(id: id, label: newLabel, notes: newNotes)
+            return ok(["ok": true, "id": id, "label": newLabel, "notes": newNotes])
+
+        case "voice_lab_delete_recording":
+            guard let id = strArg("id"), state.voiceLabStore.loadTake(id: id) != nil else {
+                return fail("Recording not found")
+            }
+            state.deleteVoiceLabTake(id: id)
+            return ok(["ok": true, "deleted": id])
+
+        case "voice_lab_diff_recordings":
+            guard let idA = strArg("takeAId"), let idB = strArg("takeBId"),
+                  let takeA = state.voiceLabStore.loadTake(id: idA),
+                  let takeB = state.voiceLabStore.loadTake(id: idB) else {
+                return fail("Both takeAId and takeBId must exist")
+            }
+            let diffs = VoiceLabTakeSnapshot.diffDSP(from: takeA.snapshot, to: takeB.snapshot).map {
+                ["id": $0.id, "label": $0.label, "from": $0.fromValue, "to": $0.toValue, "summary": $0.summary]
+            }
+            return ok([
+                "takeAId": idA, "takeBId": idB,
+                "dspDiffs": diffs,
+                "metricsA": encodeCodable(takeA.snapshot.metrics.processed),
+                "metricsB": encodeCodable(takeB.snapshot.metrics.processed)
+            ])
+
+        case "voice_lab_restore_recording":
+            guard let id = strArg("id"), let take = state.voiceLabStore.loadTake(id: id) else {
+                return fail("Recording not found")
+            }
+            guard let idx = resolveChannelIndex() else { return fail("No channel found") }
+            state.restoreDSPFromTake(take, toChannelID: state.channels[idx].id)
+            return ok(["ok": true, "restoredId": id, "channelId": state.channels[idx].id])
+
+        case "voice_lab_playback":
+            let action = (strArg("action") ?? "").lowercased()
+            if let takeId = strArg("takeId"), let t = state.voiceLabStore.loadTake(id: takeId) {
+                state.selectVoiceLabTake(t)
+            }
+            if let cmpId = strArg("compareTakeId"), let t = state.voiceLabStore.loadTake(id: cmpId) {
+                if state.compareTakeID != t.id { state.toggleCompareTake(t) }
+            }
+            switch action {
+            case "stop":
+                state.engine.voiceLab.stopPlayback()
+                state.voiceLabPlaying = false
+                state.voiceLabPlaybackProgress = 0
+            case "play", "switch":
+                let slotStr = strArg("slot") ?? "takeAProcessed"
+                let slot = VoiceLabRecorder.PlaybackSlot(rawValue: slotStr) ?? .takeAProcessed
+                if action == "switch" && state.engine.voiceLab.isPlaying {
+                    state.voiceLabPlaybackSlot = slot
+                    state.engine.voiceLab.switchPlaybackSlot(slot)
+                } else {
+                    state.playOrSwitchVoiceLab(slot: slot)
+                }
+            default:
+                return fail("action must be play, switch, or stop")
+            }
+            return ok(["ok": true, "playing": state.voiceLabPlaying, "slot": state.voiceLabPlaybackSlot.rawValue])
+
+        // 8. App Preferences & Driver
+        case "get_preferences":
+            return ok([
+                "launchAtLogin": state.preferences.launchAtLogin,
+                "autoCheckUpdates": state.preferences.autoCheckUpdates,
+                "apiPort": state.apiPort,
+                "isDevBuild": VoxCoreStorage.isDevBuild,
+                "dataDirectory": state.dataDirectory.path,
+                "recordingsDirectory": state.voiceLabStore.directory.path,
+                "driverStatus": state.driverStatusSummary()
+            ])
+
+        case "set_preferences":
+            if let launch = boolArg("launchAtLogin") { state.setLaunchAtLogin(launch) }
+            if let auto = boolArg("autoCheckUpdates") { state.setAutoCheckUpdates(auto) }
+            if let p = intArg("apiPort"), p >= 1024, p <= 65535 {
+                state.apiPort = UInt16(p)
+                state.saveConfiguration()
+            }
+            return ok(["ok": true, "preferences": encodeCodable(state.preferences), "apiPort": state.apiPort])
+
+        case "manage_driver":
+            let action = (strArg("action") ?? "status").lowercased()
+            switch action {
+            case "status":
+                state.refreshDevices()
+                return ok(state.driverStatusSummary())
+            case "install", "update":
+                let res = DriverInstaller.installDriverPrivileged()
+                state.refreshDevicesAndReconnect()
+                return ok(["ok": res.ok, "message": res.message, "driverStatus": state.driverStatusSummary()])
+            case "uninstall":
+                let res = DriverInstaller.uninstallDriverPrivileged()
+                state.refreshDevicesAndReconnect()
+                return ok(["ok": res.ok, "message": res.message, "driverStatus": state.driverStatusSummary()])
+            default:
+                return fail("action must be status, install, update, or uninstall")
+            }
+
+        default:
+            return fail("Unknown tool: \(name)")
+        }
+    }
+
+    // MARK: - JSON-RPC Helpers
+
+    private static func makeJSONRPCResult(id: Any, result: [String: Any]) -> Data? {
+        let obj: [String: Any] = ["jsonrpc": "2.0", "id": id, "result": result]
+        return try? JSONSerialization.data(withJSONObject: obj)
+    }
+
+    private static func makeJSONRPCError(id: Any, code: Int, message: String) -> Data? {
+        let obj: [String: Any] = ["jsonrpc": "2.0", "id": id, "error": ["code": code, "message": message]]
+        return try? JSONSerialization.data(withJSONObject: obj)
+    }
+
+    // MARK: - Tool Schema Definitions (42 Tools)
+
+    private static func tool(_ name: String, _ desc: String, properties: [String: Any] = [:], required: [String] = []) -> [String: Any] {
+        var schema: [String: Any] = ["type": "object", "properties": properties]
+        if !required.isEmpty { schema["required"] = required }
+        return ["name": name, "description": desc, "inputSchema": schema]
+    }
+
+    private static func prop(_ type: String, _ desc: String, enumValues: [String]? = nil) -> [String: Any] {
+        var d: [String: Any] = ["type": type, "description": desc]
+        if let e = enumValues { d["enum"] = e }
+        return d
+    }
+
+    public static func toolDefinitions() -> [[String: Any]] {
+        let chID = prop("string", "Channel ID or name (defaults to primary hardware mic)")
+        let tapModes = ["raw", "dspOnly", "lowLatencyPlugins", "full"]
+        return [
+            tool("get_state", "Get full VoxCore state: channels, routing, monitor tap modes, masters, driver health, presets, and Voice Lab summary."),
+            tool("get_meters", "Read live peak/RMS/LUFS/GR meters and buffer underrun/overrun counters.", properties: [
+                "includeSpectrum": prop("boolean", "Include 96-bin FFT spectrum array")
+            ]),
+            tool("list_devices", "List CoreAudio input/output devices, active monitor output, and HAL driver status."),
+            tool("list_running_apps", "List running apps available for native macOS CoreAudio Process Tap capture."),
+            tool("get_latency_breakdown", "Get per-plugin and per-bus latency breakdown (Monitor vs MicFX vs Stream).", properties: ["channelId": chID]),
+
+            tool("set_monitor_output", "Set the Monitor output hardware device (e.g. Arctis Nova Pro Wireless).", properties: [
+                "deviceUID": prop("string", "CoreAudio output device UID"),
+                "deviceName": prop("string", "Substring match on device name")
+            ]),
+            tool("set_buffer_frames", "Set CoreAudio buffer size in frames (64, 128, 256, or 512).", properties: [
+                "bufferFrames": prop("integer", "Buffer frames (64/128/256/512)")
+            ], required: ["bufferFrames"]),
+            tool("set_sample_rate", "Set engine sample rate in Hz (44100, 48000, or 96000).", properties: [
+                "sampleRate": prop("number", "Sample rate Hz (44100, 48000, or 96000)")
+            ], required: ["sampleRate"]),
+            tool("refresh_devices", "Re-enumerate CoreAudio hardware and force-reconnect all streams."),
+            tool("set_master_bus", "Set Monitor, Stream, or MicFX master volume/gainDb/mute.", properties: [
+                "bus": prop("string", "Master bus ID", enumValues: ["monitor", "stream", "micFX"]),
+                "volume": prop("number", "Linear volume 0.0 to 1.5 (1.0 = 0 dB)"),
+                "gainDb": prop("number", "Gain in dB (-60 to +3.5)"),
+                "muted": prop("boolean", "Mute state")
+            ], required: ["bus"]),
+
+            tool("add_channel", "Add a hardware input channel or native CoreAudio Process Tap app channel.", properties: [
+                "kind": prop("string", "Channel kind", enumValues: ["hardware", "appTap"]),
+                "deviceUID": prop("string", "Input device UID (hardware)"),
+                "deviceName": prop("string", "Input device name match (hardware)"),
+                "inputMode": prop("string", "Ch1/Ch2/Ch3/Ch4/1-2/3-4"),
+                "bundleID": prop("string", "macOS bundle ID (appTap)"),
+                "appName": prop("string", "Display app name (appTap)"),
+                "name": prop("string", "Optional strip label")
+            ], required: ["kind"]),
+            tool("remove_channel", "Remove a channel strip.", properties: ["channelId": prop("string", "Channel ID")], required: ["channelId"]),
+            tool("update_channel_routing", "Rename a channel, switch input device/channel mode (e.g. Ch1 vs Rear Line 3 dbx), link flag, or solo.", properties: [
+                "channelId": chID,
+                "name": prop("string", "New display name"),
+                "deviceUID": prop("string", "Hardware input UID"),
+                "deviceName": prop("string", "Hardware input name match"),
+                "inputMode": prop("string", "monoCh1/monoCh2/monoCh3/monoCh4/stereo12/stereo34"),
+                "linkMonitorStream": prop("boolean", "Link Monitor and Stream faders"),
+                "solo": prop("boolean", "Solo channel")
+            ]),
+            tool("set_channel_mix", "Adjust channel Monitor/Stream/MicFX volumes (linear or dB), mutes, solo, link, or monitor tap mode.", properties: [
+                "channelId": chID,
+                "monitorVolume": prop("number", "Monitor linear volume 0.0..1.5"),
+                "monitorGainDb": prop("number", "Monitor gain in dB (independent of MicFX/Stream)"),
+                "mutedMonitor": prop("boolean", "Mute on Monitor bus"),
+                "streamVolume": prop("number", "Stream linear volume 0.0..1.5"),
+                "streamGainDb": prop("number", "Stream gain in dB"),
+                "mutedStream": prop("boolean", "Mute on Stream bus"),
+                "micFXVolume": prop("number", "MicFX linear volume 0.0..1.5"),
+                "micFXGainDb": prop("number", "MicFX gain in dB"),
+                "mutedMicFX": prop("boolean", "Mute on MicFX bus"),
+                "solo": prop("boolean", "Solo toggle"),
+                "linkMonitorStream": prop("boolean", "Link Monitor and Stream"),
+                "monitorTapMode": prop("string", "Monitor tap mode", enumValues: tapModes)
+            ]),
+            tool("set_monitor_tap_mode", "Set per-channel Monitor bus tap point (raw, dspOnly, lowLatencyPlugins <=5ms, or full) and optional independent monitor level.", properties: [
+                "channelId": chID,
+                "mode": prop("string", "Monitor tap mode", enumValues: tapModes),
+                "monitorVolume": prop("number", "Optional linear Monitor volume 0.0..1.5"),
+                "monitorGainDb": prop("number", "Optional Monitor gain in dB"),
+                "mutedMonitor": prop("boolean", "Optional Monitor mute state")
+            ], required: ["mode"]),
+
+            tool("get_dsp", "Read every C11 DSP parameter and Voice Isolation state for a channel.", properties: ["channelId": chID]),
+            tool("set_dsp", "Update any C11 DSP parameter (HPF, Gate, 4-band EQ, De-Esser, Comp, Limiter, preamp gain, ANE Voice Isolation).", properties: [
+                "channelId": chID,
+                "bypassAll": prop("boolean", "Bypass entire C11 DSP chain"),
+                "inputGainDb": prop("number", "Preamp trim (-12..+24 dB)"),
+                "phaseInvert": prop("boolean", "Invert polarity"),
+                "voiceIsolationEnabled": prop("boolean", "Enable Apple Neural Engine AUSoundIsolation"),
+                "voiceIsolationStrength": prop("number", "ANE Voice Isolation wet mix 0.0..1.0"),
+                "hpfEnabled": prop("boolean", "Enable 24 dB/oct Butterworth HPF"),
+                "hpfFreqHz": prop("number", "HPF cutoff Hz (20..250)"),
+                "gateEnabled": prop("boolean", "Enable hysteresis noise gate"),
+                "gateThresholdDb": prop("number", "Gate threshold dB (-80..-10)"),
+                "gateRatio": prop("number", "Gate ratio (1.5..20)"),
+                "gateRangeDb": prop("number", "Gate attenuation floor dB (-60..0)"),
+                "gateAttackMs": prop("number", "Gate attack ms (0.5..30)"),
+                "gateHoldMs": prop("number", "Gate hold ms (10..500)"),
+                "gateReleaseMs": prop("number", "Gate release ms (20..800)"),
+                "eqEnabled": prop("boolean", "Enable 4-band parametric EQ"),
+                "eqBands": ["type": "array", "description": "Array of band patches {id:0..3, enabled?, type?, freqHz?, gainDb?, q?}", "items": ["type": "object"]],
+                "deesserEnabled": prop("boolean", "Enable split-band de-esser"),
+                "deesserFreqHz": prop("number", "De-esser frequency Hz (4000..10000)"),
+                "deesserThresholdDb": prop("number", "De-esser threshold dB (-45..-5)"),
+                "deesserMaxCutDb": prop("number", "De-esser max cut dB (0..18)"),
+                "compEnabled": prop("boolean", "Enable soft-knee compressor"),
+                "compThresholdDb": prop("number", "Comp threshold dB (-40..0)"),
+                "compRatio": prop("number", "Comp ratio (1..20)"),
+                "compKneeDb": prop("number", "Comp knee dB (0..18)"),
+                "compAttackMs": prop("number", "Comp attack ms (0.5..100)"),
+                "compReleaseMs": prop("number", "Comp release ms (20..1000)"),
+                "compMakeupDb": prop("number", "Comp makeup gain dB (-6..24)"),
+                "limiterEnabled": prop("boolean", "Enable ClipGuard limiter"),
+                "limiterCeilingDb": prop("number", "Limiter ceiling dBTP (-6..-0.1)"),
+                "limiterReleaseMs": prop("number", "Limiter release ms (20..300)")
+            ]),
+
+            tool("list_available_plugins", "Scan/list installed macOS Audio Units (.component) and VST3 (.vst3) plugins.", properties: [
+                "rescan": prop("boolean", "Force fresh scan"),
+                "query": prop("string", "Search filter"),
+                "format": prop("string", "Filter format", enumValues: ["AU", "VST3"])
+            ]),
+            tool("list_channel_plugins", "List loaded plugins on a channel (including ane-iso) with latency & parameter count.", properties: ["channelId": chID]),
+            tool("add_plugin", "Load an AU or VST3 plugin onto a channel FX rack.", properties: [
+                "channelId": chID,
+                "pluginId": prop("string", "Exact plugin ID from list_available_plugins"),
+                "query": prop("string", "Fallback name/vendor substring")
+            ]),
+            tool("remove_plugin", "Remove a plugin slot from a channel FX rack.", properties: [
+                "channelId": chID, "slotId": prop("string", "FX slot ID")
+            ], required: ["slotId"]),
+            tool("reorder_plugins", "Reorder FX rack slots on a channel.", properties: [
+                "channelId": chID,
+                "slotIds": ["type": "array", "description": "Ordered array of slot IDs", "items": ["type": "string"]]
+            ], required: ["slotIds"]),
+            tool("set_plugin_bypass", "Bypass or enable any loaded plugin slot (use slotId 'ane-iso' for AUSoundIsolation).", properties: [
+                "channelId": chID, "slotId": prop("string", "Slot ID or 'ane-iso'"), "bypassed": prop("boolean", "Bypass state")
+            ], required: ["slotId", "bypassed"]),
+            tool("get_plugin_parameters", "Inspect every parameter (address, range, unit, value) on a loaded AU/VST3 plugin.", properties: [
+                "channelId": chID, "slotId": prop("string", "Slot ID or 'ane-iso'")
+            ], required: ["slotId"]),
+            tool("set_plugin_parameter", "Set any parameter on a loaded AU/VST3 plugin (including AUSoundIsolation Wet/Dry Mix 0..100).", properties: [
+                "channelId": chID,
+                "slotId": prop("string", "Slot ID or 'ane-iso'"),
+                "address": prop("integer", "AU parameter address or VST3 param ID"),
+                "parameter": prop("string", "Parameter name or identifier"),
+                "value": prop("number", "Target value (clamped to parameter range)")
+            ], required: ["slotId", "value"]),
+            tool("toggle_plugin_ui", "Open or close a plugin's native Cocoa GUI window.", properties: [
+                "channelId": chID, "slotId": prop("string", "Slot ID or 'ane-iso'"), "open": prop("boolean", "true to open, false to close")
+            ], required: ["slotId", "open"]),
+
+            tool("list_presets", "List built-in and custom voice presets."),
+            tool("load_preset", "Apply a built-in or custom preset to a channel.", properties: [
+                "preset": prop("string", "Preset name or ID"), "channelId": chID
+            ], required: ["preset"]),
+            tool("save_preset", "Save a channel's current DSP + ANE + Monitor Tap state as a custom preset.", properties: [
+                "name": prop("string", "Preset name"), "channelId": chID,
+                "tag": prop("string", "Short badge label"), "overwrite": prop("boolean", "Overwrite existing custom preset")
+            ], required: ["name"]),
+            tool("delete_preset", "Delete a custom preset by name or ID.", properties: [
+                "preset": prop("string", "Custom preset name or ID")
+            ], required: ["preset"]),
+
+            tool("voice_lab_start_recording", "Start recording a synchronized stereo Raw + Processed Voice Lab take.", properties: [
+                "durationSeconds": prop("number", "Duration 1..15 seconds (default 5)")
+            ]),
+            tool("voice_lab_stop_recording", "Stop recording and persist raw.wav, processed.wav, and snapshot.json."),
+            tool("voice_lab_list_recordings", "List all saved Voice Lab takes with file paths and acoustic metrics."),
+            tool("voice_lab_get_recording", "Get full snapshot.json and WAV paths for a take (supports id='latest').", properties: [
+                "id": prop("string", "Take ID or 'latest'")
+            ], required: ["id"]),
+            tool("voice_lab_update_recording", "Edit label or notes on a saved Voice Lab take.", properties: [
+                "id": prop("string", "Take ID"), "label": prop("string", "New label"), "notes": prop("string", "New notes")
+            ], required: ["id"]),
+            tool("voice_lab_delete_recording", "Delete a saved Voice Lab take directory.", properties: [
+                "id": prop("string", "Take ID")
+            ], required: ["id"]),
+            tool("voice_lab_diff_recordings", "Diff DSP settings and processed metrics between two Voice Lab takes.", properties: [
+                "takeAId": prop("string", "Take A ID"), "takeBId": prop("string", "Take B ID")
+            ], required: ["takeAId", "takeBId"]),
+            tool("voice_lab_restore_recording", "Restore a saved take's DSP & ANE settings onto a channel.", properties: [
+                "id": prop("string", "Take ID"), "channelId": chID
+            ], required: ["id"]),
+            tool("voice_lab_playback", "Control sample-accurate Take A/B playback on the Monitor bus.", properties: [
+                "action": prop("string", "Playback action", enumValues: ["play", "switch", "stop"]),
+                "takeId": prop("string", "Take A ID to load"),
+                "compareTakeId": prop("string", "Take B ID to load"),
+                "slot": prop("string", "Playback slot", enumValues: ["takeARaw", "takeAProcessed", "takeBRaw", "takeBProcessed"])
+            ], required: ["action"]),
+
+            tool("get_preferences", "Read app preferences (launchAtLogin, autoCheckUpdates, port, paths, driver status)."),
+            tool("set_preferences", "Update app preferences.", properties: [
+                "launchAtLogin": prop("boolean", "Register/unregister login item"),
+                "autoCheckUpdates": prop("boolean", "Automatic Sparkle update checks"),
+                "apiPort": prop("integer", "HTTP/WS/MCP port (takes effect on restart)")
+            ]),
+            tool("manage_driver", "Check status, install/update, or uninstall the VoxCoreAudio HAL virtual audio driver.", properties: [
+                "action": prop("string", "Driver action", enumValues: ["status", "install", "update", "uninstall"])
+            ], required: ["action"])
+        ]
+    }
+}
