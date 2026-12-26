@@ -131,7 +131,12 @@ struct VoxCoreApplication: App {
 
         MenuBarExtra(isInserted: Binding(
             get: { state.preferences.showMenuBarIcon },
-            set: { state.setShowMenuBarIcon($0) }
+            set: { newValue in
+                guard state.preferences.showMenuBarIcon != newValue else { return }
+                DispatchQueue.main.async {
+                    state.setShowMenuBarIcon(newValue)
+                }
+            }
         )) {
             if let mic = state.channels.first {
                 Button(mic.mutedMicFX ? "Unmute SM7B MicFX" : "Mute SM7B MicFX") {

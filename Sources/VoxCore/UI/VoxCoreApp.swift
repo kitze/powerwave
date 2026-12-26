@@ -315,15 +315,17 @@ public final class AppState: ObservableObject {
     }
 
     public func setShowMenuBarIcon(_ enabled: Bool) {
+        let nextKeepAlive = enabled ? preferences.keepAliveInMenuBar : false
+        guard preferences.showMenuBarIcon != enabled || preferences.keepAliveInMenuBar != nextKeepAlive else { return }
         preferences.showMenuBarIcon = enabled
-        if !enabled {
-            preferences.keepAliveInMenuBar = false
-        }
+        preferences.keepAliveInMenuBar = nextKeepAlive
         saveConfiguration()
     }
 
     public func setKeepAliveInMenuBar(_ enabled: Bool) {
-        preferences.keepAliveInMenuBar = preferences.showMenuBarIcon ? enabled : false
+        let next = preferences.showMenuBarIcon ? enabled : false
+        guard preferences.keepAliveInMenuBar != next else { return }
+        preferences.keepAliveInMenuBar = next
         saveConfiguration()
     }
 
