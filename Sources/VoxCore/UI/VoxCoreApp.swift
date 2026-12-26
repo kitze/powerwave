@@ -21,6 +21,53 @@ public enum WorkspaceTab: String, CaseIterable, Identifiable {
     public var id: String { rawValue }
 }
 
+public enum SettingsTab: String, CaseIterable, Identifiable {
+    case general = "General"
+    case audio = "Audio"
+    case driver = "Driver"
+    case integrations = "Integrations"
+    case voiceLab = "Voice Lab"
+
+    public var id: String { rawValue }
+
+    public static func from(actionKey: String) -> SettingsTab? {
+        switch actionKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "general", "updates": return .general
+        case "audio": return .audio
+        case "driver", "hal": return .driver
+        case "integrations", "mcp", "freedeck": return .integrations
+        case "voicelab", "voice_lab", "voice lab": return .voiceLab
+        default: return nil
+        }
+    }
+}
+
+public enum UpdateCheckStatus: Equatable {
+    case idle
+    case checking
+    case upToDate(String)
+    case feedUnavailable(String)
+    case error(String)
+
+    public var displayText: String? {
+        switch self {
+        case .idle: return nil
+        case .checking: return "Checking for updates…"
+        case .upToDate(let msg), .feedUnavailable(let msg), .error(let msg): return msg
+        }
+    }
+
+    public var statusKey: String {
+        switch self {
+        case .idle: return "idle"
+        case .checking: return "checking"
+        case .upToDate: return "upToDate"
+        case .feedUnavailable: return "feedUnavailable"
+        case .error: return "error"
+        }
+    }
+}
+
 /// Dedicated 24fps telemetry publisher for Voice Lab waveforms, record timer, and playhead
 /// so root AppState never invalidates sliders, knobs, or preset pills during capture/playback.
 @MainActor
@@ -82,6 +129,8 @@ public final class AppState: ObservableObject {
     @Published public var showPluginBrowser: Bool = false
     @Published public var showAddApp: Bool = false
     @Published public var showSettings: Bool = false
+    @Published public var selectedSettingsTab: SettingsTab = .general
+    @Published public var updateCheckStatus: UpdateCheckStatus = .idle
     @Published public var showMicPicker: Bool = false
     @Published public var showOnboarding: Bool = false
     @Published public var onboardingStep: Int = 1
@@ -122,7 +171,9 @@ public final class AppState: ObservableObject {
     public let dataDirectory: URL
     public let voiceLabStore: VoiceLabStore
     public let mcpTokenURL: URL
-    public let mcpToken: String
+    @Published public private(set) var mcpToken: String
+    public var onCheckForUpdates: (() -> Void)?
+    public var onSyncUpdaterPreferences: ((Bool, Bool, String) -> Void)?
     private let engineQueue = DispatchQueue(label: "com.kitze.voxcore.engine.control", qos: .userInitiated)
     private let engineEnabled: Bool
     private var server: ControlServer
@@ -176,6 +227,7 @@ public final class AppState: ObservableObject {
         }
 
         voiceLabAuditionPresetName = activePresetName
+        voiceLabDurationSeconds = preferences.voiceLabDefaultDurationSeconds
         if let mic = channels.first(where: { $0.kind.isHardware }) ?? channels.first {
             voiceLabAuditionDSP = mic.dsp
             voiceLabAuditionANEEnabled = mic.voiceIsolationEnabled
@@ -245,7 +297,101 @@ public final class AppState: ObservableObject {
 
     public func setAutoCheckUpdates(_ enabled: Bool) {
         preferences.autoCheckUpdates = enabled
+        onSyncUpdaterPreferences?(preferences.autoCheckUpdates, preferences.autoDownloadUpdates, preferences.updateChannel)
         saveConfiguration()
+    }
+
+    public func setAutoDownloadUpdates(_ enabled: Bool) {
+        preferences.autoDownloadUpdates = enabled
+        onSyncUpdaterPreferences?(preferences.autoCheckUpdates, preferences.autoDownloadUpdates, preferences.updateChannel)
+        saveConfiguration()
+    }
+
+    public func setUpdateChannel(_ channel: String) {
+        let normalized = channel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "dev" ? "dev" : "stable"
+        preferences.updateChannel = normalized
+        onSyncUpdaterPreferences?(preferences.autoCheckUpdates, preferences.autoDownloadUpdates, preferences.updateChannel)
+        saveConfiguration()
+    }
+
+    public func setShowMenuBarIcon(_ enabled: Bool) {
+        preferences.showMenuBarIcon = enabled
+        if !enabled {
+            preferences.keepAliveInMenuBar = false
+        }
+        saveConfiguration()
+    }
+
+    public func setKeepAliveInMenuBar(_ enabled: Bool) {
+        preferences.keepAliveInMenuBar = preferences.showMenuBarIcon ? enabled : false
+        saveConfiguration()
+    }
+
+    public func checkForUpdates() {
+        if let hook = onCheckForUpdates {
+            hook()
+        } else {
+            updateCheckStatus = .feedUnavailable(
+                VoxCoreStorage.isDevBuild
+                    ? "Updates disabled in Dev builds."
+                    : "Update feed not published yet · v\(VoxCoreStorage.appVersion)"
+            )
+        }
+    }
+
+    @discardableResult
+    public func rotateMCPToken() throws -> String {
+        let fresh = try VoxCoreStorage.rotateMCPToken(baseDir: dataDirectory)
+        mcpToken = fresh
+        server.setMCPAuthToken(fresh)
+        server.broadcastState()
+        return fresh
+    }
+
+    public func setVoiceLabDefaultDuration(_ seconds: Double) {
+        let clamped = max(1.0, min(15.0, seconds))
+        preferences.voiceLabDefaultDurationSeconds = clamped
+        voiceLabDurationSeconds = clamped
+        saveConfiguration()
+    }
+
+    public func setVoiceLabMaxTakes(_ maxTakes: Int) {
+        let clamped = max(0, maxTakes)
+        preferences.voiceLabMaxTakes = clamped
+        if clamped > 0 {
+            let removed = voiceLabStore.enforceRetention(maxTakes: clamped)
+            if removed > 0 {
+                voiceLabTakes = voiceLabStore.loadAllTakes()
+                if let sel = selectedTakeID, !voiceLabTakes.contains(where: { $0.id == sel }) {
+                    selectedTakeID = voiceLabTakes.first?.id
+                    if let next = voiceLabTakes.first {
+                        loadTakeIntoPlaybackSlotA(next)
+                    } else {
+                        engine.voiceLab.stopPlayback()
+                        voiceLabPlaying = false
+                    }
+                }
+            }
+        }
+        saveConfiguration()
+    }
+
+    public func resetPrimaryDSPToDefaults() {
+        guard let mic = primaryHardwareChannel(),
+              let idx = channels.firstIndex(where: { $0.id == mic.id }) else { return }
+        if let profile = MicrophoneLibrary.profile(id: channels[idx].micProfileID) {
+            channels[idx].dsp = profile.recommendedDSP
+            channels[idx].voiceIsolationEnabled = profile.recommendedVoiceIsolation
+            channels[idx].voiceIsolationStrength = profile.recommendedVoiceIsolationStrength
+            activePresetName = profile.displayName
+        } else {
+            let broadcast = SM7BPresets.all[0]
+            channels[idx].dsp = broadcast.dsp
+            channels[idx].voiceIsolationEnabled = broadcast.voiceIsolation
+            channels[idx].voiceIsolationStrength = broadcast.voiceIsolationStrength
+            activePresetName = broadcast.name
+        }
+        channelDidMutate(channels[idx])
     }
 
     public func allPresets() -> [VoicePreset] {
@@ -982,7 +1128,12 @@ public final class AppState: ObservableObject {
                 plugins: plugins,
                 bufferFrames: bf
             )
-            voiceLabTakes.insert(take, at: 0)
+            if preferences.voiceLabMaxTakes > 0 {
+                voiceLabStore.enforceRetention(maxTakes: preferences.voiceLabMaxTakes)
+                voiceLabTakes = voiceLabStore.loadAllTakes()
+            } else {
+                voiceLabTakes.insert(take, at: 0)
+            }
             selectedTakeID = take.id
             voiceLabStatusMessage = nil
         } catch {
@@ -1750,11 +1901,11 @@ public final class AppState: ObservableObject {
             return ["ok": true, "state": buildAPISnapshot()]
 
         case "set_buffer_frames":
-            if let frames = payload["bufferFrames"] as? Int, [64, 128, 256, 512].contains(frames) {
+            if let frames = payload["bufferFrames"] as? Int, [32, 64, 128, 256, 512].contains(frames) {
                 setBufferFrames(UInt32(frames))
                 return ["ok": true, "state": buildAPISnapshot()]
             }
-            return ["ok": false, "error": "Invalid bufferFrames (expected 64, 128, 256, or 512)"]
+            return ["ok": false, "error": "Invalid bufferFrames (expected 32, 64, 128, 256, or 512)"]
 
         case "set_monitor_tap_mode":
             guard let idx = resolveChannelIndex() else { return ["ok": false] }
@@ -1828,11 +1979,14 @@ public final class AppState: ObservableObject {
             if let step = payload["step"] as? Int {
                 onboardingStep = max(1, min(3, step))
             }
+            if sheet == "settings", let tabStr = payload["tab"] as? String, let tab = SettingsTab.from(actionKey: tabStr) {
+                selectedSettingsTab = tab
+            }
             showSettings = (sheet == "settings")
             showMicPicker = (sheet == "micpicker" || sheet == "mics")
             showAddApp = (sheet == "addapp" || sheet == "apps")
             showOnboarding = (sheet == "onboarding" || sheet == "setup")
-            return ["ok": true, "sheet": sheet, "onboardingStep": onboardingStep]
+            return ["ok": true, "sheet": sheet, "onboardingStep": onboardingStep, "settingsTab": selectedSettingsTab.rawValue]
 
         case "capture_snapshot":
             let name = (payload["name"] as? String) ?? "snapshot"
@@ -1854,6 +2008,9 @@ public final class AppState: ObservableObject {
                     if let excl = payload["excludeBundleIds"] as? [String] {
                         addAppExcludedBundleIDs = Set(excl.map { $0.lowercased() })
                     }
+                }
+                if sheet == "settings", let tabStr = payload["tab"] as? String, let tab = SettingsTab.from(actionKey: tabStr) {
+                    selectedSettingsTab = tab
                 }
                 showSettings = (sheet == "settings")
                 showMicPicker = (sheet == "micpicker" || sheet == "mics")
@@ -2041,7 +2198,7 @@ public struct MainConsoleView: View {
                             .overlay(alignment: .topTrailing) {
                                 if state.driverStatus.needsAttention {
                                     Circle()
-                                        .fill(Theme.warning)
+                                        .fill(Theme.danger)
                                         .frame(width: 7, height: 7)
                                         .overlay(
                                             Circle()

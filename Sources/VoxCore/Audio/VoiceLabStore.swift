@@ -123,6 +123,24 @@ public final class VoiceLabStore {
         _ = rebuildIndex(from: loadAllTakesWithoutRebuild())
     }
 
+    @discardableResult
+    public func enforceRetention(maxTakes: Int) -> Int {
+        guard maxTakes > 0 else { return 0 }
+        let takes = loadAllTakesWithoutRebuild()
+        guard takes.count > maxTakes else { return 0 }
+        var removed = 0
+        for take in takes.dropFirst(maxTakes) {
+            if fm.fileExists(atPath: take.folderURL.path) {
+                try? fm.removeItem(at: take.folderURL)
+                removed += 1
+            }
+        }
+        if removed > 0 {
+            _ = rebuildIndex(from: loadAllTakesWithoutRebuild())
+        }
+        return removed
+    }
+
     public func loadAudio(for take: VoiceLabTake) throws -> (raw: WAVAudioData, processed: WAVAudioData) {
         let raw = try WAVCodec.readWAV(from: take.rawWavURL)
         let proc = try WAVCodec.readWAV(from: take.processedWavURL)

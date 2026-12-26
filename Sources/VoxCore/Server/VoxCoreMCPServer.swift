@@ -255,8 +255,8 @@ public enum VoxCoreMCPServer {
             return ok(["ok": true, "monitorOutputUID": uid, "monitorOutputName": state.outputDevices.first { $0.uid == uid }?.name ?? ""])
 
         case "set_buffer_frames":
-            guard let frames = intArg("bufferFrames"), [64, 128, 256, 512].contains(frames) else {
-                return fail("bufferFrames must be 64, 128, 256, or 512")
+            guard let frames = intArg("bufferFrames"), [32, 64, 128, 256, 512].contains(frames) else {
+                return fail("bufferFrames must be 32, 64, 128, 256, or 512")
             }
             state.setBufferFrames(UInt32(frames))
             return ok(["ok": true, "bufferFrames": frames, "latencyMs": state.latencyMs])
@@ -1145,9 +1145,30 @@ public enum VoxCoreMCPServer {
         case "get_preferences":
             return ok([
                 "launchAtLogin": state.preferences.launchAtLogin,
+                "showMenuBarIcon": state.preferences.showMenuBarIcon,
+                "keepAliveInMenuBar": state.preferences.keepAliveInMenuBar,
                 "autoCheckUpdates": state.preferences.autoCheckUpdates,
+                "autoDownloadUpdates": state.preferences.autoDownloadUpdates,
+                "updateChannel": state.preferences.updateChannel,
+                "updateStatus": state.updateCheckStatus.statusKey,
+                "updateStatusMessage": state.updateCheckStatus.displayText as Any,
+                "appVersion": VoxCoreStorage.appVersion,
+                "buildCommit": VoxCoreStorage.gitCommit,
                 "onboardingCompleted": state.preferences.onboardingCompleted,
+                "sampleRate": state.sampleRate,
+                "bufferFrames": state.bufferFrames,
+                "latencyMs": state.latencyMs,
+                "monitorOutputUID": state.monitorOutputUID,
                 "apiPort": state.apiPort,
+                "mcpEndpoint": "http://127.0.0.1:\(state.apiPort)/mcp",
+                "mcpToolCount": VoxCoreMCPServer.toolCount,
+                "mcpTokenPath": state.mcpTokenURL.path,
+                "voxcoreMcpCliPath": VoxCoreStorage.voxcoreMCPCLIPath(),
+                "wsClientsCount": state.wsClientsCount,
+                "freedeckPluginInstalled": DriverInstaller.isFreedeckPluginInstalled,
+                "voiceLabDefaultDurationSeconds": state.preferences.voiceLabDefaultDurationSeconds,
+                "voiceLabMaxTakes": state.preferences.voiceLabMaxTakes,
+                "voiceLabTakeCount": state.voiceLabTakes.count,
                 "isDevBuild": VoxCoreStorage.isDevBuild,
                 "dataDirectory": state.dataDirectory.path,
                 "recordingsDirectory": state.voiceLabStore.directory.path,
@@ -1156,7 +1177,11 @@ public enum VoxCoreMCPServer {
 
         case "set_preferences":
             if let launch = boolArg("launchAtLogin") { state.setLaunchAtLogin(launch) }
+            if let showIcon = boolArg("showMenuBarIcon") { state.setShowMenuBarIcon(showIcon) }
+            if let keepAlive = boolArg("keepAliveInMenuBar") { state.setKeepAliveInMenuBar(keepAlive) }
             if let auto = boolArg("autoCheckUpdates") { state.setAutoCheckUpdates(auto) }
+            if let autoDL = boolArg("autoDownloadUpdates") { state.setAutoDownloadUpdates(autoDL) }
+            if let channel = strArg("updateChannel") { state.setUpdateChannel(channel) }
             if let done = boolArg("onboardingCompleted") {
                 state.preferences.onboardingCompleted = done
                 state.saveConfiguration()
@@ -1165,7 +1190,38 @@ public enum VoxCoreMCPServer {
                 state.apiPort = UInt16(p)
                 state.saveConfiguration()
             }
-            return ok(["ok": true, "preferences": encodeCodable(state.preferences), "apiPort": state.apiPort])
+            if let dur = doubleArg("voiceLabDefaultDurationSeconds") {
+                state.setVoiceLabDefaultDuration(dur)
+            }
+            if let maxTakes = intArg("voiceLabMaxTakes") {
+                state.setVoiceLabMaxTakes(maxTakes)
+            }
+            var tokenRotated = false
+            if boolArg("rotateMcpToken") == true {
+                do {
+                    _ = try state.rotateMCPToken()
+                    tokenRotated = true
+                } catch {
+                    return fail("Failed to rotate MCP token: \(error.localizedDescription)")
+                }
+            }
+            var dspReset = false
+            if boolArg("resetDspDefaults") == true {
+                state.resetPrimaryDSPToDefaults()
+                dspReset = true
+            }
+            if boolArg("checkForUpdates") == true {
+                state.checkForUpdates()
+            }
+            return ok([
+                "ok": true,
+                "preferences": encodeCodable(state.preferences),
+                "apiPort": state.apiPort,
+                "tokenRotated": tokenRotated,
+                "dspReset": dspReset,
+                "updateStatus": state.updateCheckStatus.statusKey,
+                "updateStatusMessage": state.updateCheckStatus.displayText as Any
+            ])
 
         case "manage_driver":
             let action = (strArg("action") ?? "status").lowercased()
@@ -1238,8 +1294,8 @@ public enum VoxCoreMCPServer {
                 "deviceUID": prop("string", "CoreAudio output device UID"),
                 "deviceName": prop("string", "Substring match on device name")
             ]),
-            tool("set_buffer_frames", "Set CoreAudio buffer size in frames (64, 128, 256, or 512).", properties: [
-                "bufferFrames": prop("integer", "Buffer frames (64/128/256/512)")
+            tool("set_buffer_frames", "Set CoreAudio buffer size in frames (32, 64, 128, 256, or 512).", properties: [
+                "bufferFrames": prop("integer", "Buffer frames (32/64/128/256/512)")
             ], required: ["bufferFrames"]),
             tool("set_sample_rate", "Set engine sample rate in Hz (44100, 48000, or 96000).", properties: [
                 "sampleRate": prop("number", "Sample rate Hz (44100, 48000, or 96000)")
@@ -1456,12 +1512,21 @@ public enum VoxCoreMCPServer {
                 "action": prop("string", "Onboarding action", enumValues: ["status", "open", "close", "complete", "reset"]),
                 "step": prop("integer", "Optional wizard step (1, 2, or 3)")
             ], required: ["action"]),
-            tool("get_preferences", "Read app preferences (launchAtLogin, autoCheckUpdates, onboardingCompleted, port, paths, driver status)."),
-            tool("set_preferences", "Update app preferences.", properties: [
+            tool("get_preferences", "Read all app preferences (General, Updates, Audio, Driver, Integrations/MCP, Voice Lab defaults & retention)."),
+            tool("set_preferences", "Update app preferences across General, Updates, Integrations, and Voice Lab.", properties: [
                 "launchAtLogin": prop("boolean", "Register/unregister login item"),
+                "showMenuBarIcon": prop("boolean", "Show VoxCore icon in macOS menu bar"),
+                "keepAliveInMenuBar": prop("boolean", "Keep engine running in menu bar when window closes"),
                 "autoCheckUpdates": prop("boolean", "Automatic Sparkle update checks"),
+                "autoDownloadUpdates": prop("boolean", "Automatic background update downloads"),
+                "updateChannel": prop("string", "Update channel", enumValues: ["stable", "dev"]),
                 "onboardingCompleted": prop("boolean", "Mark first-run hardware onboarding completed or pending"),
-                "apiPort": prop("integer", "HTTP/WS/MCP port (takes effect on restart)")
+                "apiPort": prop("integer", "HTTP/WS/MCP port (takes effect on restart)"),
+                "voiceLabDefaultDurationSeconds": prop("number", "Default Voice Lab recording duration (1..15s)"),
+                "voiceLabMaxTakes": prop("integer", "Max saved Voice Lab takes (0 = unlimited)"),
+                "rotateMcpToken": prop("boolean", "Atomically rotate MCP Bearer token (mode 0600)"),
+                "resetDspDefaults": prop("boolean", "Reset primary mic DSP to its default profile"),
+                "checkForUpdates": prop("boolean", "Trigger an update check with inline feed pre-flight")
             ]),
             tool("manage_driver", "Check status, install/update, or uninstall the VoxCoreAudio HAL virtual audio driver.", properties: [
                 "action": prop("string", "Driver action", enumValues: ["status", "install", "update", "uninstall"])

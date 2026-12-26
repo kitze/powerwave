@@ -572,4 +572,45 @@ final class MCPServerTests: XCTestCase {
         XCTAssertEqual(undone["undone"] as? Bool, true)
         state.engine.voiceLab.stopPlayback()
     }
+
+    func testExpandedPreferencesAnd32FrameBufferMCP() async throws {
+        XCTAssertEqual(VoxCoreMCPServer.toolCount, 50)
+        let origToken = state.mcpToken
+
+        let (bufRes, eBuf) = try await callTool("set_buffer_frames", args: ["bufferFrames": 32])
+        XCTAssertFalse(eBuf)
+        XCTAssertEqual(bufRes["bufferFrames"] as? Int, 32)
+        XCTAssertEqual(state.bufferFrames, 32)
+
+        let (setRes, eSet) = try await callTool("set_preferences", args: [
+            "showMenuBarIcon": false,
+            "keepAliveInMenuBar": true,
+            "autoDownloadUpdates": true,
+            "updateChannel": "dev",
+            "voiceLabDefaultDurationSeconds": 10.0,
+            "voiceLabMaxTakes": 50,
+            "rotateMcpToken": true,
+            "resetDspDefaults": true,
+            "checkForUpdates": true
+        ])
+        XCTAssertFalse(eSet)
+        XCTAssertEqual(setRes["tokenRotated"] as? Bool, true)
+        XCTAssertEqual(setRes["dspReset"] as? Bool, true)
+        XCTAssertNotEqual(state.mcpToken, origToken)
+        XCTAssertFalse(state.preferences.showMenuBarIcon)
+        XCTAssertFalse(state.preferences.keepAliveInMenuBar, "Hiding menu bar icon must disable keep-alive")
+        XCTAssertTrue(state.preferences.autoDownloadUpdates)
+        XCTAssertEqual(state.preferences.updateChannel, "dev")
+        XCTAssertEqual(state.voiceLabDurationSeconds, 10.0, accuracy: 0.01)
+        XCTAssertEqual(state.preferences.voiceLabMaxTakes, 50)
+
+        let (getRes, eGet) = try await callTool("get_preferences")
+        XCTAssertFalse(eGet)
+        XCTAssertEqual(getRes["mcpToolCount"] as? Int, 50)
+        XCTAssertEqual(getRes["bufferFrames"] as? Int, 32)
+        XCTAssertEqual(getRes["updateChannel"] as? String, "dev")
+        XCTAssertEqual(getRes["voiceLabMaxTakes"] as? Int, 50)
+        XCTAssertNotNil(getRes["voxcoreMcpCliPath"] as? String)
+        XCTAssertNotEqual(getRes["updateStatus"] as? String, "idle")
+    }
 }

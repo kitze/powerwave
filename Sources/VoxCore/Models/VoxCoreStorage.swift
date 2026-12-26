@@ -60,6 +60,26 @@ public enum VoxCoreStorage {
             return existing
         }
 
+        return try writeFreshMCPToken(baseDir: baseDir)
+    }
+
+    /// Atomically replaces the MCP Bearer token with a new 64-char hex token (mode `0600`).
+    public static func rotateMCPToken(baseDir: URL = appSupportDirectory()) throws -> String {
+        let fm = FileManager.default
+        try fm.createDirectory(at: baseDir, withIntermediateDirectories: true)
+        return try writeFreshMCPToken(baseDir: baseDir)
+    }
+
+    public static func voxcoreMCPCLIPath() -> String {
+        let localBin = (NSHomeDirectory() as NSString).appendingPathComponent(".local/bin/voxcore-mcp")
+        if FileManager.default.isExecutableFile(atPath: localBin) {
+            return localBin
+        }
+        return Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/voxcore-mcp").path
+    }
+
+    private static func writeFreshMCPToken(baseDir: URL) throws -> String {
+        let tokenURL = mcpTokenURL(baseDir: baseDir)
         let key = SymmetricKey(size: .bits256)
         let token = key.withUnsafeBytes { bytes in
             bytes.map { String(format: "%02x", $0) }.joined()

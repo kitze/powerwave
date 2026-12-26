@@ -364,4 +364,73 @@ final class PersistenceAndConfigTests: XCTestCase {
         XCTAssertFalse(cfgText.contains("addAppExcludedBundleIDs"))
         XCTAssertFalse(cfgText.contains("com.example.hidden"))
     }
+
+    func testExpandedPreferencesTokenRotationAndVoiceLabRetention() throws {
+        // Legacy JSON migrates cleanly with sensible defaults
+        let legacyJSON = #"{"launchAtLogin":false,"autoCheckUpdates":true}"#.data(using: .utf8)!
+        let migrated = try JSONDecoder().decode(AppPreferences.self, from: legacyJSON)
+        XCTAssertTrue(migrated.showMenuBarIcon)
+        XCTAssertTrue(migrated.keepAliveInMenuBar)
+        XCTAssertFalse(migrated.autoDownloadUpdates)
+        XCTAssertEqual(migrated.updateChannel, "stable")
+        XCTAssertEqual(migrated.voiceLabDefaultDurationSeconds, 5.0, accuracy: 0.01)
+        XCTAssertEqual(migrated.voiceLabMaxTakes, 0)
+
+        // Full round-trip
+        let full = AppPreferences(
+            launchAtLogin: true,
+            autoCheckUpdates: false,
+            onboardingCompleted: true,
+            showMenuBarIcon: false,
+            keepAliveInMenuBar: false,
+            autoDownloadUpdates: true,
+            updateChannel: "dev",
+            voiceLabDefaultDurationSeconds: 10.0,
+            voiceLabMaxTakes: 25
+        )
+        let decoded = try JSONDecoder().decode(AppPreferences.self, from: JSONEncoder().encode(full))
+        XCTAssertEqual(decoded, full)
+
+        // Atomic 0600 token rotation
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("voxcore-settings-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let t1 = try VoxCoreStorage.loadOrCreateMCPToken(baseDir: tmp)
+        let t2 = try VoxCoreStorage.rotateMCPToken(baseDir: tmp)
+        XCTAssertNotEqual(t1, t2)
+        XCTAssertEqual(t2.count, 64)
+        let attrs = try FileManager.default.attributesOfItem(atPath: VoxCoreStorage.mcpTokenURL(baseDir: tmp).path)
+        XCTAssertEqual((attrs[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+
+        // Voice Lab retention prunes oldest takes & updates index.json
+        let store = VoiceLabStore(directory: tmp.appendingPathComponent("TestRecordings", isDirectory: true))
+        let samples = [Float](repeating: 0.1, count: 4800)
+        let metrics = VoiceLabAnalyzer.analyze(rawL: samples, rawR: samples, procL: samples, procR: samples, sampleRate: 48000)
+        let audio = VoiceLabCapturedAudio(rawL: samples, rawR: samples, procL: samples, procR: samples, sampleRate: 48000, metrics: metrics)
+        let hw = VoiceLabHardwareSnapshot(
+            channelId: "mic-1", channelName: "SM7B Mic",
+            inputDeviceUID: "u", inputDeviceName: "Scarlett", inputMode: "Mono Ch 1",
+            inputGainDb: 0, monitorOutputUID: "m", monitorOutputName: "Headphones",
+            routing: VoiceLabRoutingSnapshot(
+                monitorVolume: 1, streamVolume: 1, micFXVolume: 1,
+                mutedMonitor: false, mutedStream: false, mutedMicFX: false, driverLoaded: true
+            )
+        )
+        let dspSnap = VoiceLabDSPSnapshot(
+            activePresetName: "Raw", bypassAll: true,
+            voiceIsolationEnabled: false, voiceIsolationStrength: 0.5,
+            settings: DSPSettingsModel()
+        )
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        for i in 0..<4 {
+            try store.saveTake(audio: audio, hardware: hw, dsp: dspSnap, plugins: [], bufferFrames: 64, label: "Take \(i)", date: base.addingTimeInterval(Double(i * 10)))
+        }
+        XCTAssertEqual(store.loadAllTakes().count, 4)
+        let removed = store.enforceRetention(maxTakes: 2)
+        XCTAssertEqual(removed, 2)
+        let remaining = store.loadAllTakes()
+        XCTAssertEqual(remaining.count, 2)
+        XCTAssertEqual(remaining.map(\.snapshot.label), ["Take 3", "Take 2"])
+        XCTAssertEqual(store.readIndexEntries().count, 2)
+    }
 }

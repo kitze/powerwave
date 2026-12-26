@@ -28,6 +28,12 @@ public final class ControlServer {
     public var mcpAuthToken: String?
     public var requireMCPAuth: Bool = true
 
+    public func setMCPAuthToken(_ token: String?) {
+        queue.sync {
+            self.mcpAuthToken = token
+        }
+    }
+
     private var listener: NWListener?
     private let queue = DispatchQueue(label: "com.kitze.voxcore.controlserver")
     private var wsClients: [ObjectIdentifier: NWConnection] = [:]

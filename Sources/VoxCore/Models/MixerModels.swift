@@ -537,15 +537,40 @@ public struct AppPreferences: Codable, Equatable {
     public var launchAtLogin: Bool
     public var autoCheckUpdates: Bool
     public var onboardingCompleted: Bool
+    public var showMenuBarIcon: Bool
+    public var keepAliveInMenuBar: Bool
+    public var autoDownloadUpdates: Bool
+    public var updateChannel: String
+    public var voiceLabDefaultDurationSeconds: Double
+    public var voiceLabMaxTakes: Int
 
-    public init(launchAtLogin: Bool = false, autoCheckUpdates: Bool = true, onboardingCompleted: Bool = false) {
+    public init(
+        launchAtLogin: Bool = false,
+        autoCheckUpdates: Bool = true,
+        onboardingCompleted: Bool = false,
+        showMenuBarIcon: Bool = true,
+        keepAliveInMenuBar: Bool = true,
+        autoDownloadUpdates: Bool = false,
+        updateChannel: String = "stable",
+        voiceLabDefaultDurationSeconds: Double = 5.0,
+        voiceLabMaxTakes: Int = 0
+    ) {
         self.launchAtLogin = launchAtLogin
         self.autoCheckUpdates = autoCheckUpdates
         self.onboardingCompleted = onboardingCompleted
+        self.showMenuBarIcon = showMenuBarIcon
+        self.keepAliveInMenuBar = keepAliveInMenuBar
+        self.autoDownloadUpdates = autoDownloadUpdates
+        self.updateChannel = updateChannel
+        self.voiceLabDefaultDurationSeconds = voiceLabDefaultDurationSeconds
+        self.voiceLabMaxTakes = voiceLabMaxTakes
     }
 
     enum CodingKeys: String, CodingKey {
         case launchAtLogin, autoCheckUpdates, onboardingCompleted
+        case showMenuBarIcon, keepAliveInMenuBar
+        case autoDownloadUpdates, updateChannel
+        case voiceLabDefaultDurationSeconds, voiceLabMaxTakes
     }
 
     public init(from decoder: Decoder) throws {
@@ -554,6 +579,15 @@ public struct AppPreferences: Codable, Equatable {
         autoCheckUpdates = try c.decodeIfPresent(Bool.self, forKey: .autoCheckUpdates) ?? true
         // Existing installs with legacy config.json automatically skip onboarding
         onboardingCompleted = try c.decodeIfPresent(Bool.self, forKey: .onboardingCompleted) ?? true
+        showMenuBarIcon = try c.decodeIfPresent(Bool.self, forKey: .showMenuBarIcon) ?? true
+        keepAliveInMenuBar = try c.decodeIfPresent(Bool.self, forKey: .keepAliveInMenuBar) ?? true
+        autoDownloadUpdates = try c.decodeIfPresent(Bool.self, forKey: .autoDownloadUpdates) ?? false
+        let rawChannel = (try c.decodeIfPresent(String.self, forKey: .updateChannel) ?? "stable").lowercased()
+        updateChannel = (rawChannel == "dev") ? "dev" : "stable"
+        let rawDur = try c.decodeIfPresent(Double.self, forKey: .voiceLabDefaultDurationSeconds) ?? 5.0
+        voiceLabDefaultDurationSeconds = max(1.0, min(15.0, rawDur))
+        let rawMax = try c.decodeIfPresent(Int.self, forKey: .voiceLabMaxTakes) ?? 0
+        voiceLabMaxTakes = max(0, rawMax)
     }
 }
 
