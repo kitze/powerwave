@@ -6,9 +6,45 @@ import VoxCoreCore
 final class VoxCoreAppDelegate: NSObject, NSApplicationDelegate {
     var onWillTerminate: (() -> Void)?
     var shouldKeepAlive: (() -> Bool)?
+    var onOpenSettings: (() -> Void)?
+    private var keyMonitor: Any?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
+        if keyMonitor == nil {
+            keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+                if mods == .command && event.charactersIgnoringModifiers == "," {
+                    self?.onOpenSettings?()
+                    return nil
+                }
+                return event
+            }
+        }
+    }
+
+    @objc private func openSettingsMenuAction(_ sender: Any?) {
+        onOpenSettings?()
+    }
+
+    func installSettingsMenuItem() {
+        guard let appMenu = NSApp.mainMenu?.items.first?.submenu else { return }
+        if appMenu.items.contains(where: { $0.action == #selector(openSettingsMenuAction(_:)) }) {
+            return
+        }
+        var insertIdx = 1
+        for (idx, item) in appMenu.items.enumerated() {
+            let t = item.title
+            if t.hasPrefix("About") || t.hasPrefix("Check for Updates") {
+                insertIdx = idx + 1
+            }
+        }
+        let targetIdx = min(appMenu.items.count, insertIdx)
+        let settingsItem = NSMenuItem(title: "Settings…", action: #selector(openSettingsMenuAction(_:)), keyEquivalent: ",")
+        settingsItem.keyEquivalentModifierMask = [.command]
+        settingsItem.target = self
+        appMenu.insertItem(NSMenuItem.separator(), at: targetIdx)
+        appMenu.insertItem(settingsItem, at: targetIdx + 1)
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -16,6 +52,10 @@ final class VoxCoreAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if let monitor = keyMonitor {
+            NSEvent.removeMonitor(monitor)
+            keyMonitor = nil
+        }
         onWillTerminate?()
     }
 }
@@ -48,6 +88,10 @@ struct VoxCoreApplication: App {
                         guard let state else { return true }
                         return state.preferences.keepAliveInMenuBar && state.preferences.showMenuBarIcon
                     }
+                    appDelegate.onOpenSettings = { [weak state] in
+                        showMainConsole()
+                        state?.showSettings = true
+                    }
                     state.onCheckForUpdates = { [weak state, weak updater] in
                         guard let state else { return }
                         updater?.checkForUpdates(state: state, openSettingsOnInlineStatus: false)
@@ -60,31 +104,28 @@ struct VoxCoreApplication: App {
                         autoDownload: state.preferences.autoDownloadUpdates,
                         channel: state.preferences.updateChannel
                     )
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                        appDelegate.installSettingsMenuItem()
+                    }
                 }
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1320, height: 820)
         .windowResizability(.contentMinSize)
         .commands {
-            CommandGroup(after: .appInfo) {
-                if !VoxCoreStorage.isDevBuild {
-                    Button("Check for Updates…") {
-                        showMainConsole()
-                        updater.checkForUpdates(state: state, openSettingsOnInlineStatus: true)
-                    }
-                }
-                Divider()
-                Button("Settings…") {
-                    showMainConsole()
-                    state.showSettings = true
-                }
-                .keyboardShortcut(",", modifiers: .command)
-            }
             CommandMenu("View") {
                 Button("Studio") { state.selectedWorkspaceTab = .studio }
                     .keyboardShortcut("1", modifiers: .command)
                 Button("Voice Lab") { state.selectedWorkspaceTab = .voiceLab }
                     .keyboardShortcut("2", modifiers: .command)
+            }
+            if !VoxCoreStorage.isDevBuild {
+                CommandGroup(after: .appInfo) {
+                    Button("Check for Updates…") {
+                        showMainConsole()
+                        updater.checkForUpdates(state: state, openSettingsOnInlineStatus: true)
+                    }
+                }
             }
         }
 
