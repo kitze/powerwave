@@ -307,10 +307,19 @@ public struct AddAppTapSheet: View {
                                     .lineLimit(2)
                             }
                         }
-                    case .xlrInterface(let iface, _, _, _):
-                        Label("\(iface) — pick your XLR mic in Studio after adding", systemImage: "cable.connector")
-                            .font(.system(size: 11))
-                            .foregroundColor(Theme.cyan)
+                    case .xlrInterface(let ifaceID, let iface, _, _, _):
+                        HStack(spacing: 10) {
+                            if let profile = InterfaceLibrary.profile(id: ifaceID) {
+                                FloatingHardwareCutoutView(audioInterface: profile, width: 64, height: 40, shadowRadius: 6, shadowY: 2)
+                            } else {
+                                Image(systemName: "cable.connector")
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundColor(Theme.cyan)
+                            }
+                            Text("\(iface) — pick your XLR mic in Studio after adding")
+                                .font(.system(size: 11))
+                                .foregroundColor(Theme.cyan)
+                        }
                     case .generic(let name):
                         Text(name)
                             .font(.system(size: 11))

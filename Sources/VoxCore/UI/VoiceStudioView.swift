@@ -92,6 +92,7 @@ public struct VoiceStudioView: View {
 
     @State private var expandedStage: ChainStage? = nil
     @State private var showSavePresetPopover: Bool = false
+    @State private var showInterfacePopover: Bool = false
     @State private var newPresetName: String = ""
 
     public init(
@@ -134,7 +135,7 @@ public struct VoiceStudioView: View {
                         meters: state.meters,
                         channelID: channel.id,
                         sampleRate: state.sampleRate,
-                        height: channel.kind.isHardware ? 200 : 216,
+                        height: channel.kind.isHardware ? 186 : 216,
                         onCommit: { state.channelDidMutate(channel, liveDrag: true) }
                     )
                 }
@@ -183,6 +184,7 @@ public struct VoiceStudioView: View {
 
     private var micHardwareCard: some View {
         let activeProfile = MicrophoneLibrary.profile(id: channel.micProfileID)
+        let activeIface = state.activeInterfaceProfile(for: channel)
         let detection = state.detectedHardware(for: channel)
         let autoMatchProfile: MicrophoneProfile? = {
             if case .exactMic(let p, _) = detection, p.id != channel.micProfileID {
@@ -190,58 +192,142 @@ public struct VoiceStudioView: View {
             }
             return nil
         }()
+        let signalLine: String = {
+            if let iface = activeIface, let mic = activeProfile {
+                return "\(mic.model) → \(iface.displayName)"
+            }
+            if let iface = activeIface {
+                return "→ \(iface.displayName)"
+            }
+            if let det = detection {
+                return det.summaryLabel
+            }
+            return "Select a microphone profile"
+        }()
 
-        return HStack(spacing: 10) {
-            Button {
-                state.showMicPicker = true
-            } label: {
-                HStack(spacing: 10) {
-                    MicThumbnailView(profile: activeProfile, size: 38, cornerRadius: 9)
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            Text(activeProfile?.displayName ?? "Select Microphone")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundColor(Theme.text0)
-                            if let cat = activeProfile?.category {
-                                Text(cat.rawValue)
-                                    .font(.system(size: 9, weight: .medium, design: .monospaced))
-                                    .foregroundColor(Theme.text2)
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1)
-                                    .background(Theme.controlSurface, in: Capsule())
-                            }
-                        }
-                        if let det = detection {
-                            Text(det.summaryLabel)
-                                .font(Theme.mono10)
+        return ZStack {
+            StudioHardwareRadialBackdrop(cornerRadius: 14, accentGlow: Theme.cyan)
+            HStack(spacing: 14) {
+                Button {
+                    state.showMicPicker = true
+                } label: {
+                    FloatingHardwareCutoutView(mic: activeProfile, size: 92, shadowRadius: 12, shadowY: 5)
+                        .frame(width: 96, height: 96)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Change microphone profile from the 20-mic studio library")
+
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 6) {
+                        Text(activeProfile?.displayName ?? "Select Microphone")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundColor(Theme.text0)
+                            .lineLimit(1)
+                        if let cat = activeProfile?.category {
+                            Text(cat.rawValue)
+                                .font(.system(size: 9, weight: .medium, design: .monospaced))
                                 .foregroundColor(Theme.text2)
-                                .lineLimit(1)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.white.opacity(0.06), in: Capsule())
+                        }
+                        if let conn = activeProfile?.connection {
+                            Text(conn.rawValue)
+                                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                .foregroundColor(conn == .xlr ? Theme.amber : Theme.cyan)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.black.opacity(0.45), in: Capsule())
                         }
                     }
-                    Spacer()
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundColor(Theme.text2)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help("Choose from 20 tuned studio microphone profiles")
 
-            if let match = autoMatchProfile {
-                Button("Apply \(match.model)") {
-                    state.selectMicrophoneProfile(match, forChannelID: channel.id, applyPreset: true)
+                    Text(signalLine)
+                        .font(Theme.mono10)
+                        .foregroundColor(Theme.text1)
+                        .lineLimit(1)
+
+                    HStack(spacing: 7) {
+                        Button("Change Mic") {
+                            state.showMicPicker = true
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .help("Choose from 20 tuned studio microphone profiles")
+
+                        Button("Setup Rig…") {
+                            state.openOnboarding(step: 1)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .help("Launch the 3-step hardware detection & mic check wizard")
+
+                        if let match = autoMatchProfile {
+                            Button("Apply \(match.model)") {
+                                state.selectMicrophoneProfile(match, forChannelID: channel.id, applyPreset: true)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(Theme.emerald)
+                            .controlSize(.small)
+                            .help("Auto-detected \(match.displayName) — click to load its matched studio EQ & dynamics")
+                        }
+                    }
+                    .padding(.top, 2)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(Theme.emerald)
-                .controlSize(.small)
-                .help("Auto-detected \(match.displayName) — click to load its matched studio EQ & dynamics")
+
+                Spacer(minLength: 4)
+
+                if let iface = activeIface {
+                    HStack(spacing: 10) {
+                        Image(systemName: "arrow.right")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(Theme.text2)
+
+                        Button {
+                            showInterfacePopover = true
+                        } label: {
+                            VStack(spacing: 2) {
+                                FloatingHardwareCutoutView(audioInterface: iface, width: 114, height: 68, shadowRadius: 10, shadowY: 4)
+                                Text(iface.shortName)
+                                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                    .foregroundColor(Theme.text2)
+                                    .lineLimit(1)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("Change audio interface (\(iface.displayName) · \(iface.maxGainDb) dB max gain)")
+                        .popover(isPresented: $showInterfacePopover, arrowEdge: .bottom) {
+                            InterfacePickerPopover(state: state, channelID: channel.id, isPresented: $showInterfacePopover)
+                        }
+                    }
+                } else {
+                    Button {
+                        showInterfacePopover = true
+                    } label: {
+                        VStack(spacing: 3) {
+                            Image(systemName: "slider.horizontal.below.rectangle")
+                                .font(.system(size: 18, weight: .medium))
+                                .foregroundColor(Theme.text2)
+                            Text("Interface")
+                                .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                .foregroundColor(Theme.text2)
+                        }
+                        .frame(width: 72, height: 68)
+                        .background(Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.hairline, style: StrokeStyle(lineWidth: 0.75, dash: [4, 3])))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Assign your audio interface from the 20-interface studio library")
+                    .popover(isPresented: $showInterfacePopover, arrowEdge: .bottom) {
+                        InterfacePickerPopover(state: state, channelID: channel.id, isPresented: $showInterfacePopover)
+                    }
+                }
             }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .background(Theme.raisedSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 0.75))
+        .frame(height: 112)
     }
 
     private var channelHeaderBar: some View {

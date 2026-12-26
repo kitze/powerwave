@@ -6,12 +6,41 @@ public struct CoreAudioDeviceInfo: Identifiable, Hashable {
     public var id: String { uid }
     public let objectID: AudioDeviceID
     public let uid: String
+    public let modelUID: String
+    public let usbVendorID: UInt16?
+    public let usbProductID: UInt16?
     public let name: String
     public let manufacturer: String
     public let inputChannels: Int
     public let outputChannels: Int
     public let sampleRate: Double
     public let isVirtual: Bool
+
+    public init(
+        objectID: AudioDeviceID,
+        uid: String,
+        modelUID: String = "",
+        usbVendorID: UInt16? = nil,
+        usbProductID: UInt16? = nil,
+        name: String,
+        manufacturer: String,
+        inputChannels: Int,
+        outputChannels: Int,
+        sampleRate: Double,
+        isVirtual: Bool
+    ) {
+        self.objectID = objectID
+        self.uid = uid
+        self.modelUID = modelUID
+        self.usbVendorID = usbVendorID
+        self.usbProductID = usbProductID
+        self.name = name
+        self.manufacturer = manufacturer
+        self.inputChannels = inputChannels
+        self.outputChannels = outputChannels
+        self.sampleRate = sampleRate
+        self.isVirtual = isVirtual
+    }
 
     public var isVoxCoreVirtual: Bool {
         uid.hasPrefix("com.kitze.voxcore.driver.")
@@ -208,12 +237,37 @@ public enum CoreAudioDevices {
         return listPtr.reduce(0) { $0 + Int($1.mNumberChannels) }
     }
 
+    public static func parseUSBIDs(uid: String, modelUID: String) -> (vendor: UInt16?, product: UInt16?) {
+        let combined = "\(uid) \(modelUID)"
+        // Common macOS CoreAudio USB UID pattern: AppleUSBAudioEngine:<mfg>:<model>:<loc>:1,2 or vid/pid hex tags
+        if let vidRange = combined.range(of: #"(?i)vid[:_=]?([0-9a-f]{4})"#, options: .regularExpression),
+           let pidRange = combined.range(of: #"(?i)pid[:_=]?([0-9a-f]{4})"#, options: .regularExpression) {
+            let vidStr = String(combined[vidRange]).suffix(4)
+            let pidStr = String(combined[pidRange]).suffix(4)
+            return (UInt16(vidStr, radix: 16), UInt16(pidStr, radix: 16))
+        }
+        // CoreAudio AppleUSBAudioEngine:Brand:Model:00000012:1 pattern rarely embeds PID directly;
+        // try extracting colon-separated 4-hex pairs if formatted like "0x1235:0x8212"
+        if let hexPair = combined.range(of: #"(?i)0x([0-9a-f]{4})[:_-]0x([0-9a-f]{4})"#, options: .regularExpression) {
+            let token = String(combined[hexPair])
+            let parts = token.split { $0 == ":" || $0 == "_" || $0 == "-" }
+            if parts.count == 2 {
+                let v = parts[0].dropFirst(2)
+                let p = parts[1].dropFirst(2)
+                return (UInt16(v, radix: 16), UInt16(p, radix: 16))
+            }
+        }
+        return (nil, nil)
+    }
+
     public static func inspectDevice(_ deviceID: AudioDeviceID) -> CoreAudioDeviceInfo? {
         guard let uid = stringProperty(deviceID, selector: kAudioDevicePropertyDeviceUID),
               let name = stringProperty(deviceID, selector: kAudioObjectPropertyName) else {
             return nil
         }
+        let modelUID = stringProperty(deviceID, selector: kAudioDevicePropertyModelUID) ?? ""
         let mfg = stringProperty(deviceID, selector: kAudioObjectPropertyManufacturer) ?? ""
+        let (vid, pid) = parseUSBIDs(uid: uid, modelUID: modelUID)
         let inCh = streamChannelCount(deviceID, scope: kAudioObjectPropertyScopeInput)
         let outCh = streamChannelCount(deviceID, scope: kAudioObjectPropertyScopeOutput)
 
@@ -239,6 +293,9 @@ public enum CoreAudioDevices {
         return CoreAudioDeviceInfo(
             objectID: deviceID,
             uid: uid,
+            modelUID: modelUID,
+            usbVendorID: vid,
+            usbProductID: pid,
             name: name,
             manufacturer: mfg,
             inputChannels: inCh,

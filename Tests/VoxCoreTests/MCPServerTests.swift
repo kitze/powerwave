@@ -68,10 +68,10 @@ final class MCPServerTests: XCTestCase {
         let unk = try await rpc(["jsonrpc": "2.0", "id": 3, "method": "bogus/method"])
         XCTAssertEqual((unk?["error"] as? [String: Any])?["code"] as? Int, -32601)
 
-        // tools/list returns >= 47 complete schemas
+        // tools/list returns >= 50 complete schemas
         let listResp = try await rpc(["jsonrpc": "2.0", "id": 4, "method": "tools/list"])
         let tools = try XCTUnwrap((listResp?["result"] as? [String: Any])?["tools"] as? [[String: Any]])
-        XCTAssertGreaterThanOrEqual(tools.count, 47)
+        XCTAssertGreaterThanOrEqual(tools.count, 50)
         for t in tools {
             XCTAssertNotNil(t["name"] as? String)
             XCTAssertNotNil(t["description"] as? String)
@@ -240,6 +240,26 @@ final class MCPServerTests: XCTestCase {
         XCTAssertFalse(e7)
         XCTAssertEqual(try XCTUnwrap(shifted["monitorGainDb"] as? Double), -2.0, accuracy: 0.1)
         XCTAssertEqual(try XCTUnwrap(shifted["streamGainDb"] as? Double), -8.0, accuracy: 0.1)
+
+        // 4. Interface library & onboarding MCP tools
+        let (ifaces, e8) = try await callTool("list_interfaces")
+        XCTAssertFalse(e8)
+        XCTAssertEqual(ifaces["count"] as? Int, 20)
+
+        let (selIface, e9) = try await callTool("select_interface", args: ["interfaceId": "focusrite-scarlett-4i4-3rd"])
+        XCTAssertFalse(e9)
+        XCTAssertEqual(selIface["interfaceProfileId"] as? String, "focusrite-scarlett-4i4-3rd")
+        XCTAssertEqual(state.channels[0].interfaceProfileID, "focusrite-scarlett-4i4-3rd")
+
+        let (onbOpen, e10) = try await callTool("manage_onboarding", args: ["action": "open", "step": 2])
+        XCTAssertFalse(e10)
+        XCTAssertEqual(onbOpen["isOpen"] as? Bool, true)
+        XCTAssertEqual(onbOpen["step"] as? Int, 2)
+
+        let (onbDone, e11) = try await callTool("manage_onboarding", args: ["action": "complete"])
+        XCTAssertFalse(e11)
+        XCTAssertEqual(onbDone["onboardingCompleted"] as? Bool, true)
+        XCTAssertEqual(state.showOnboarding, false)
     }
 
     func testMCPTokenPersistenceAndPermissions() throws {

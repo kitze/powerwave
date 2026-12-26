@@ -199,6 +199,14 @@ public struct SettingsSheet: View {
                             set: { state.setAutoCheckUpdates($0) }
                         ))
                     }
+                    Button("Run Hardware Setup…") {
+                        dismiss()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                            state.openOnboarding(step: 1)
+                        }
+                    }
+                    .controlSize(.small)
+                    .help("Launch the interactive 3-step hardware detection, mic pairing, and mic check wizard")
                     LabeledContent("Version") {
                         Text("\(VoxCoreStorage.appVersion) (\(String(VoxCoreStorage.gitCommit.prefix(7))))")
                             .font(Theme.mono10)

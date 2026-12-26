@@ -1,4 +1,5 @@
 import XCTest
+import AppKit
 @testable import VoxCoreCore
 
 final class PersistenceAndConfigTests: XCTestCase {
@@ -233,17 +234,81 @@ final class PersistenceAndConfigTests: XCTestCase {
         } else { XCTFail("Expected HyperX QuadCast 2 detection") }
 
         // XLR interface detections
-        if case .xlrInterface(let iface, _, _, let suggested) = MicrophoneLibrary.detect(deviceName: "Scarlett 4i4 USB", manufacturer: "Focusrite") {
-            XCTAssertEqual(iface, "Focusrite Scarlett")
+        if case .xlrInterface(let ifaceID, let iface, _, _, let suggested) = MicrophoneLibrary.detect(deviceName: "Scarlett 4i4 USB", manufacturer: "Focusrite") {
+            XCTAssertEqual(ifaceID, "focusrite-scarlett-4i4-3rd")
+            XCTAssertEqual(iface, "Focusrite Scarlett 4i4 (3rd Gen)")
             XCTAssertTrue(suggested.contains("shure-sm7b"))
         } else { XCTFail("Expected Focusrite Scarlett XLR detection") }
 
-        if case .xlrInterface(let iface, _, _, _) = MicrophoneLibrary.detect(deviceName: "Wave XLR", manufacturer: "Elgato") {
+        if case .xlrInterface(let ifaceID, let iface, _, _, _) = MicrophoneLibrary.detect(deviceName: "Wave XLR", manufacturer: "Elgato") {
+            XCTAssertEqual(ifaceID, "elgato-wave-xlr")
             XCTAssertEqual(iface, "Elgato Wave XLR")
         } else { XCTFail("Expected Elgato Wave XLR detection") }
 
-        if case .xlrInterface(let iface, _, _, _) = MicrophoneLibrary.detect(deviceName: "RØDECaster Pro II") {
-            XCTAssertEqual(iface, "RØDECaster")
+        if case .xlrInterface(let ifaceID, let iface, _, _, _) = MicrophoneLibrary.detect(deviceName: "RØDECaster Pro II") {
+            XCTAssertEqual(ifaceID, "rode-rodecaster-pro-2")
+            XCTAssertEqual(iface, "RØDE RØDECaster Pro II")
         } else { XCTFail("Expected RØDECaster detection") }
+
+        // Verify all 20 bundled mic PNGs have true transparent outer corners
+        for mic in MicrophoneLibrary.all {
+            if let img = MicImageLoader.image(forImageName: mic.imageName),
+               let tiff = img.tiffRepresentation,
+               let rep = NSBitmapImageRep(data: tiff) {
+                XCTAssertEqual(rep.colorAt(x: 0, y: 0)?.alphaComponent ?? 1.0, 0.0, accuracy: 0.01, "Expected transparent corner on \(mic.id)")
+            }
+        }
+    }
+
+    func testInterfaceLibraryAutoDetectionBundledPNGsAndOnboardingMigration() throws {
+        XCTAssertEqual(InterfaceLibrary.all.count, 20)
+
+        for iface in InterfaceLibrary.all {
+            XCTAssertNotNil(InterfaceImageLoader.imageURL(forImageName: iface.imageName), "Missing bundled PNG for \(iface.id)")
+            let img = try XCTUnwrap(InterfaceImageLoader.image(forImageName: iface.imageName), "Failed to load PNG for \(iface.id)")
+            if let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff) {
+                XCTAssertEqual(rep.colorAt(x: 0, y: 0)?.alphaComponent ?? 1.0, 0.0, accuracy: 0.01, "Expected transparent corner on \(iface.id)")
+            }
+        }
+
+        let cases: [(String, String, String)] = [
+            ("Scarlett Solo USB", "Focusrite", "focusrite-scarlett-solo-3rd"),
+            ("Scarlett Solo 4th Gen", "Focusrite", "focusrite-scarlett-solo-4th"),
+            ("Scarlett 2i2 USB", "Focusrite", "focusrite-scarlett-2i2-3rd"),
+            ("Scarlett 2i2 4th Gen", "Focusrite", "focusrite-scarlett-2i2-4th"),
+            ("Scarlett 4i4 USB", "Focusrite", "focusrite-scarlett-4i4-3rd"),
+            ("Scarlett 4i4 4th Gen", "Focusrite", "focusrite-scarlett-4i4-4th"),
+            ("Scarlett 18i20 4th Gen", "Focusrite", "focusrite-scarlett-18i20-4th"),
+            ("Vocaster One", "Focusrite", "focusrite-vocaster-one"),
+            ("Vocaster Two", "Focusrite", "focusrite-vocaster-two"),
+            ("Clarett+ 2Pre", "Focusrite", "focusrite-clarett-plus-2pre"),
+            ("Wave XLR", "Elgato", "elgato-wave-xlr"),
+            ("RØDECaster Pro II", "RØDE", "rode-rodecaster-pro-2"),
+            ("RØDECaster Duo", "RØDE", "rode-rodecaster-duo"),
+            ("Audient iD4", "Audient", "audient-id4-mk2"),
+            ("EVO 4", "Audient", "audient-evo-4"),
+            ("Volt 2", "Universal Audio", "ua-volt-2"),
+            ("Apollo Twin X", "Universal Audio", "ua-apollo-twin-x"),
+            ("SSL 2+ MKII", "Solid State Logic", "ssl-2-plus-mk2"),
+            ("MOTU M2", "MOTU", "motu-m2"),
+            ("Shure MVX2U", "Shure", "shure-mvx2u")
+        ]
+        for (name, mfg, expectedID) in cases {
+            XCTAssertEqual(
+                InterfaceLibrary.detect(deviceName: name, manufacturer: mfg)?.id,
+                expectedID,
+                "Failed detection for \(name)"
+            )
+        }
+
+        // Fresh install defaults onboardingCompleted == false; legacy JSON migrates to true
+        let fresh = AppPreferences()
+        XCTAssertFalse(fresh.onboardingCompleted)
+
+        let legacyJSON = #"{"launchAtLogin":true,"autoCheckUpdates":false}"#.data(using: .utf8)!
+        let migrated = try JSONDecoder().decode(AppPreferences.self, from: legacyJSON)
+        XCTAssertTrue(migrated.onboardingCompleted)
+        XCTAssertTrue(migrated.launchAtLogin)
+        XCTAssertFalse(migrated.autoCheckUpdates)
     }
 }

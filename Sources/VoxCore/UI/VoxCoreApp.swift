@@ -83,6 +83,8 @@ public final class AppState: ObservableObject {
     @Published public var showAddApp: Bool = false
     @Published public var showSettings: Bool = false
     @Published public var showMicPicker: Bool = false
+    @Published public var showOnboarding: Bool = false
+    @Published public var onboardingStep: Int = 1
 
     // Voice Lab state & persistent history
     @Published public var isVoiceLabRecording: Bool = false
@@ -199,6 +201,10 @@ public final class AppState: ObservableObject {
             startControlServer()
             startMeterLoop()
             startEngine(forceRestart: true)
+            if !preferences.onboardingCompleted {
+                onboardingStep = 1
+                showOnboarding = true
+            }
         }
     }
 
@@ -659,7 +665,53 @@ public final class AppState: ObservableObject {
         let dev = inputDevices.first { $0.uid == uid }
         let name = dev?.name ?? channel.name
         let mfg = dev?.manufacturer ?? ""
-        return MicrophoneLibrary.detect(deviceName: name, manufacturer: mfg, uid: uid)
+        return MicrophoneLibrary.detect(
+            deviceName: name,
+            manufacturer: mfg,
+            uid: uid,
+            modelUID: dev?.modelUID ?? "",
+            usbVendorID: dev?.usbVendorID,
+            usbProductID: dev?.usbProductID
+        )
+    }
+
+    public func detectedInterface(for channel: ChannelModel) -> AudioInterfaceProfile? {
+        guard case .hardwareInput(let uid, _) = channel.kind else { return nil }
+        let dev = inputDevices.first { $0.uid == uid }
+        let name = dev?.name ?? channel.name
+        return InterfaceLibrary.detect(
+            deviceName: name,
+            manufacturer: dev?.manufacturer ?? "",
+            uid: uid,
+            modelUID: dev?.modelUID ?? "",
+            usbVendorID: dev?.usbVendorID,
+            usbProductID: dev?.usbProductID
+        )
+    }
+
+    public func activeInterfaceProfile(for channel: ChannelModel) -> AudioInterfaceProfile? {
+        if let explicit = InterfaceLibrary.profile(id: channel.interfaceProfileID) {
+            return explicit
+        }
+        return detectedInterface(for: channel)
+    }
+
+    public func selectInterfaceProfile(_ profile: AudioInterfaceProfile?, forChannelID channelID: String) {
+        guard let idx = channels.firstIndex(where: { $0.id == channelID }) else { return }
+        channels[idx].interfaceProfileID = profile?.id
+        channelDidMutate(channels[idx])
+    }
+
+    public func openOnboarding(step: Int = 1) {
+        onboardingStep = max(1, min(3, step))
+        showOnboarding = true
+    }
+
+    public func completeOnboarding() {
+        preferences.onboardingCompleted = true
+        showOnboarding = false
+        saveConfiguration()
+        server.broadcastState()
     }
 
     public func selectMicrophoneProfile(_ profile: MicrophoneProfile, forChannelID channelID: String, applyPreset: Bool = true) {
@@ -1478,6 +1530,7 @@ public final class AppState: ObservableObject {
             "voiceLabAuditionPreset": voiceLabAuditionPresetName,
             "voiceLabLooping": voiceLabLoopEnabled,
             "activePreset": activePresetName,
+            "onboardingCompleted": preferences.onboardingCompleted,
             "presets": allPresets().map { $0.name },
             "driverLoaded": driverLoaded,
             "driverStatus": driverStatusSummary(),
@@ -1537,6 +1590,17 @@ public final class AppState: ObservableObject {
                 ]
                 if ch.kind.isHardware {
                     dict["micProfileId"] = ch.micProfileID as Any
+                    dict["interfaceProfileId"] = ch.interfaceProfileID as Any
+                    if let activeIface = activeInterfaceProfile(for: ch) {
+                        dict["activeInterface"] = [
+                            "id": activeIface.id,
+                            "displayName": activeIface.displayName,
+                            "shortName": activeIface.shortName,
+                            "brand": activeIface.brand,
+                            "imageName": activeIface.imageName,
+                            "manualOverride": ch.interfaceProfileID != nil
+                        ]
+                    }
                     if let det = detectedHardware(for: ch) {
                         dict["detectedHardware"] = det.toDictionary()
                     }
@@ -1705,17 +1769,25 @@ public final class AppState: ObservableObject {
 
         case "set_sheet":
             let sheet = ((payload["sheet"] as? String) ?? "none").lowercased()
+            if let step = payload["step"] as? Int {
+                onboardingStep = max(1, min(3, step))
+            }
             showSettings = (sheet == "settings")
             showMicPicker = (sheet == "micpicker" || sheet == "mics")
             showAddApp = (sheet == "addapp" || sheet == "apps")
-            return ["ok": true, "sheet": sheet]
+            showOnboarding = (sheet == "onboarding" || sheet == "setup")
+            return ["ok": true, "sheet": sheet, "onboardingStep": onboardingStep]
 
         case "capture_snapshot":
             let name = (payload["name"] as? String) ?? "snapshot"
+            if let step = payload["step"] as? Int {
+                onboardingStep = max(1, min(3, step))
+            }
             if let sheet = (payload["sheet"] as? String)?.lowercased() {
                 showSettings = (sheet == "settings")
                 showMicPicker = (sheet == "micpicker" || sheet == "mics")
                 showAddApp = (sheet == "addapp" || sheet == "apps")
+                showOnboarding = (sheet == "onboarding" || sheet == "setup")
             }
             let wantSheet = ((payload["target"] as? String)?.lowercased() == "sheet")
             guard let url = captureWindowSnapshot(name: name, captureSheet: wantSheet) else {
@@ -1830,6 +1902,9 @@ public struct MainConsoleView: View {
         }
         .sheet(isPresented: $state.showMicPicker) {
             MicPickerSheet(state: state, channelID: state.selectedChannelID)
+        }
+        .sheet(isPresented: $state.showOnboarding) {
+            OnboardingWizardView(state: state)
         }
     }
 

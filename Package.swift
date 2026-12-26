@@ -42,7 +42,8 @@ let package = Package(
             dependencies: ["CVoxDSP", "CVST3Host"],
             path: "Sources/VoxCore",
             resources: [
-                .copy("Resources/Mics")
+                .copy("Resources/Mics"),
+                .copy("Resources/Interfaces")
             ],
             swiftSettings: [
                 .swiftLanguageMode(.v5)

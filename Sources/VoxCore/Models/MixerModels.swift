@@ -330,6 +330,7 @@ public struct ChannelModel: Codable, Identifiable, Equatable {
     public var solo: Bool = false
     public var monitorTapMode: MonitorTapMode = .dspOnly
     public var micProfileID: String? = nil
+    public var interfaceProfileID: String? = nil
 
     // Apple Neural Engine Voice Isolation (AUSoundIsolation)
     public var voiceIsolationEnabled: Bool = false
@@ -344,7 +345,8 @@ public struct ChannelModel: Codable, Identifiable, Equatable {
         kind: ChannelKind,
         sfSymbol: String,
         accentHex: String,
-        micProfileID: String? = nil
+        micProfileID: String? = nil,
+        interfaceProfileID: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -353,12 +355,13 @@ public struct ChannelModel: Codable, Identifiable, Equatable {
         self.accentHex = accentHex
         self.monitorTapMode = kind.isHardware ? .dspOnly : .full
         self.micProfileID = micProfileID
+        self.interfaceProfileID = interfaceProfileID
     }
 
     enum CodingKeys: String, CodingKey {
         case id, name, kind, sfSymbol, accentHex
         case monitorVolume, streamVolume, micFXVolume, linkMonitorStream, linkOffsetDb
-        case mutedMonitor, mutedStream, mutedMicFX, solo, monitorTapMode, micProfileID
+        case mutedMonitor, mutedStream, mutedMicFX, solo, monitorTapMode, micProfileID, interfaceProfileID
         case voiceIsolationEnabled, voiceIsolationStrength
         case dsp, fxSlots
     }
@@ -394,6 +397,8 @@ public struct ChannelModel: Codable, Identifiable, Equatable {
         } else {
             micProfileID = nil
         }
+        let decodedIfaceID = try c.decodeIfPresent(String.self, forKey: .interfaceProfileID)
+        interfaceProfileID = (decodedIfaceID?.isEmpty == false) ? decodedIfaceID : nil
         voiceIsolationEnabled = try c.decodeIfPresent(Bool.self, forKey: .voiceIsolationEnabled) ?? false
         voiceIsolationStrength = try c.decodeIfPresent(Float.self, forKey: .voiceIsolationStrength) ?? 0.65
         dsp = try c.decodeIfPresent(DSPSettingsModel.self, forKey: .dsp) ?? DSPSettingsModel()
@@ -531,10 +536,24 @@ public struct MeterData: Equatable {
 public struct AppPreferences: Codable, Equatable {
     public var launchAtLogin: Bool
     public var autoCheckUpdates: Bool
+    public var onboardingCompleted: Bool
 
-    public init(launchAtLogin: Bool = false, autoCheckUpdates: Bool = true) {
+    public init(launchAtLogin: Bool = false, autoCheckUpdates: Bool = true, onboardingCompleted: Bool = false) {
         self.launchAtLogin = launchAtLogin
         self.autoCheckUpdates = autoCheckUpdates
+        self.onboardingCompleted = onboardingCompleted
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case launchAtLogin, autoCheckUpdates, onboardingCompleted
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        launchAtLogin = try c.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? false
+        autoCheckUpdates = try c.decodeIfPresent(Bool.self, forKey: .autoCheckUpdates) ?? true
+        // Existing installs with legacy config.json automatically skip onboarding
+        onboardingCompleted = try c.decodeIfPresent(Bool.self, forKey: .onboardingCompleted) ?? true
     }
 }
 

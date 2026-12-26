@@ -57,14 +57,14 @@ public struct AudioInterfaceMatch: Equatable {
 
 public enum HardwareDetectionResult: Equatable {
     case exactMic(MicrophoneProfile, deviceName: String)
-    case xlrInterface(interfaceName: String, brand: String, deviceName: String, suggestedMicIDs: [String])
+    case xlrInterface(interfaceID: String?, interfaceName: String, brand: String, deviceName: String, suggestedMicIDs: [String])
     case generic(deviceName: String)
 
     public var summaryLabel: String {
         switch self {
         case .exactMic(let profile, _):
             return "Detected \(profile.displayName)"
-        case .xlrInterface(let name, _, _, _):
+        case .xlrInterface(_, let name, _, _, _):
             return "\(name) (XLR)"
         case .generic(let name):
             return name
@@ -79,6 +79,13 @@ public enum HardwareDetectionResult: Equatable {
         }
     }
 
+    public var interfaceProfile: AudioInterfaceProfile? {
+        if case .xlrInterface(let id, _, _, _, _) = self {
+            return InterfaceLibrary.profile(id: id)
+        }
+        return nil
+    }
+
     public func toDictionary() -> [String: Any] {
         switch self {
         case .exactMic(let p, let dev):
@@ -90,14 +97,22 @@ public enum HardwareDetectionResult: Equatable {
                 "category": p.category.rawValue,
                 "connection": p.connection.rawValue
             ]
-        case .xlrInterface(let name, let brand, let dev, let suggested):
-            return [
+        case .xlrInterface(let ifaceID, let name, let brand, let dev, let suggested):
+            var d: [String: Any] = [
                 "kind": "xlrInterface",
                 "deviceName": dev,
                 "interfaceName": name,
                 "brand": brand,
                 "suggestedMicIds": suggested
             ]
+            if let ifaceID = ifaceID {
+                d["interfaceId"] = ifaceID
+                if let profile = InterfaceLibrary.profile(id: ifaceID) {
+                    d["imageName"] = profile.imageName
+                    d["shortName"] = profile.shortName
+                }
+            }
+            return d
         case .generic(let dev):
             return [
                 "kind": "generic",
@@ -378,8 +393,15 @@ public enum MicrophoneLibrary {
         }
     }
 
-    public static func detect(deviceName: String, manufacturer: String = "", uid: String = "") -> HardwareDetectionResult {
-        let haystack = "\(deviceName) \(manufacturer) \(uid)".lowercased()
+    public static func detect(
+        deviceName: String,
+        manufacturer: String = "",
+        uid: String = "",
+        modelUID: String = "",
+        usbVendorID: UInt16? = nil,
+        usbProductID: UInt16? = nil
+    ) -> HardwareDetectionResult {
+        let haystack = "\(deviceName) \(manufacturer) \(uid) \(modelUID)".lowercased()
 
         // 1. Check exact USB/named microphone matches first (longest tokens first so "podmic usb" beats "podmic")
         let tokenPairs: [(String, MicrophoneProfile)] = all.flatMap { p in
@@ -392,10 +414,29 @@ public enum MicrophoneLibrary {
             }
         }
 
-        // 2. Check common XLR audio interfaces
+        // 2. Check the 20-model InterfaceLibrary first for exact profile + transparent cutout matching
+        if let profile = InterfaceLibrary.detect(
+            deviceName: deviceName,
+            manufacturer: manufacturer,
+            uid: uid,
+            modelUID: modelUID,
+            usbVendorID: usbVendorID,
+            usbProductID: usbProductID
+        ) {
+            return .xlrInterface(
+                interfaceID: profile.id,
+                interfaceName: profile.displayName,
+                brand: profile.brand,
+                deviceName: deviceName,
+                suggestedMicIDs: profile.suggestedMicIDs
+            )
+        }
+
+        // 3. Fallback generic XLR interfaces not in the 20-image gallery (e.g. GoXLR)
         for iface in interfaces {
             if iface.matchTokens.contains(where: { haystack.contains($0) }) {
                 return .xlrInterface(
+                    interfaceID: nil,
                     interfaceName: iface.interfaceName,
                     brand: iface.brand,
                     deviceName: deviceName,
@@ -412,22 +453,19 @@ public enum MicImageLoader {
     private static let cache = NSCache<NSString, NSImage>()
 
     public static func imageURL(forImageName name: String) -> URL? {
-        if let url = Bundle.module.url(forResource: name, withExtension: "jpg", subdirectory: "Mics") {
-            return url
-        }
-        if let resURL = Bundle.main.resourceURL {
-            let bundled = resURL
-                .appendingPathComponent("VoxCore_VoxCoreCore.bundle")
-                .appendingPathComponent("Mics")
-                .appendingPathComponent("\(name).jpg")
-            if FileManager.default.fileExists(atPath: bundled.path) {
-                return bundled
+        for ext in ["png", "jpg"] {
+            if let url = Bundle.module.url(forResource: name, withExtension: ext, subdirectory: "Mics") {
+                return url
             }
-            let direct = resURL
-                .appendingPathComponent("Mics")
-                .appendingPathComponent("\(name).jpg")
-            if FileManager.default.fileExists(atPath: direct.path) {
-                return direct
+            if let resURL = Bundle.main.resourceURL {
+                let candidates = [
+                    resURL.appendingPathComponent("VoxCore_VoxCoreCore.bundle/Contents/Resources/Mics/\(name).\(ext)"),
+                    resURL.appendingPathComponent("VoxCore_VoxCoreCore.bundle/Mics/\(name).\(ext)"),
+                    resURL.appendingPathComponent("Mics/\(name).\(ext)")
+                ]
+                for url in candidates where FileManager.default.fileExists(atPath: url.path) {
+                    return url
+                }
             }
         }
         return nil

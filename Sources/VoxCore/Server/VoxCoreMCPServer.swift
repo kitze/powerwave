@@ -1,8 +1,8 @@
 import Foundation
 
-/// Full-coverage Streamable HTTP JSON-RPC 2.0 MCP server for VoxCore (47 tools).
+/// Full-coverage Streamable HTTP JSON-RPC 2.0 MCP server for VoxCore (50 tools).
 /// Exposes every device, routing, monitor tap mode, C11 DSP, AU/VST3 plugin parameter,
-/// preset CRUD, Voice Lab take history, microphone library, preference, and HAL driver control live.
+/// preset CRUD, Voice Lab take history, microphone/interface library, onboarding, preference, and HAL driver control live.
 public enum VoxCoreMCPServer {
     public static var toolCount: Int { toolDefinitions().count }
 
@@ -1054,11 +1054,99 @@ public enum VoxCoreMCPServer {
                 "activePreset": state.activePresetName
             ])
 
-        // 9. App Preferences & Driver
+        // 9. Audio Interface Library & Onboarding
+        case "list_interfaces":
+            let q = strArg("query") ?? ""
+            let brand = strArg("brand")
+            let cat = strArg("category").flatMap { raw in
+                InterfaceCategory.allCases.first { $0.rawValue.caseInsensitiveCompare(raw) == .orderedSame }
+            }
+            let matches = InterfaceLibrary.search(q, brand: brand, category: cat)
+            let ch = resolveChannelIndex().map { state.channels[$0] }
+            let detected = ch.flatMap { state.detectedInterface(for: $0) }
+            let active = ch.flatMap { state.activeInterfaceProfile(for: $0) }
+            return ok([
+                "count": matches.count,
+                "activeInterfaceId": active?.id as Any,
+                "detectedInterfaceId": detected?.id as Any,
+                "interfaces": matches.map { i in
+                    [
+                        "id": i.id,
+                        "brand": i.brand,
+                        "model": i.model,
+                        "displayName": i.displayName,
+                        "shortName": i.shortName,
+                        "category": i.category.rawValue,
+                        "imageName": i.imageName,
+                        "preampChannels": i.preampChannels,
+                        "maxGainDb": i.maxGainDb,
+                        "tagline": i.tagline,
+                        "suggestedMicIds": i.suggestedMicIDs
+                    ] as [String: Any]
+                }
+            ])
+
+        case "select_interface":
+            guard let idx = resolveChannelIndex() else { return fail("Channel not found") }
+            let ch = state.channels[idx]
+            guard ch.kind.isHardware else { return fail("select_interface requires a hardware mic channel") }
+            if boolArg("clear") == true {
+                state.selectInterfaceProfile(nil, forChannelID: ch.id)
+                let auto = state.activeInterfaceProfile(for: state.channels[idx])
+                return ok(["ok": true, "channelId": ch.id, "interfaceProfileId": NSNull(), "detectedInterfaceId": auto?.id as Any])
+            }
+            let target: AudioInterfaceProfile?
+            if let ifaceID = strArg("interfaceId") ?? strArg("interfaceProfileId"), !ifaceID.isEmpty {
+                target = InterfaceLibrary.profile(id: ifaceID)
+            } else if let q = strArg("query"), !q.isEmpty {
+                target = InterfaceLibrary.search(q).first
+            } else {
+                return fail("Provide interfaceId, query, or clear=true")
+            }
+            guard let profile = target else { return fail("Audio interface profile not found") }
+            state.selectInterfaceProfile(profile, forChannelID: ch.id)
+            return ok([
+                "ok": true,
+                "channelId": ch.id,
+                "interfaceProfileId": profile.id,
+                "displayName": profile.displayName
+            ])
+
+        case "manage_onboarding":
+            let action = (strArg("action") ?? "status").lowercased()
+            switch action {
+            case "status":
+                return ok([
+                    "onboardingCompleted": state.preferences.onboardingCompleted,
+                    "isOpen": state.showOnboarding,
+                    "step": state.onboardingStep
+                ])
+            case "open":
+                let step = intArg("step") ?? state.onboardingStep
+                state.openOnboarding(step: step)
+                return ok(["ok": true, "isOpen": true, "step": state.onboardingStep])
+            case "close":
+                state.showOnboarding = false
+                return ok(["ok": true, "isOpen": false, "onboardingCompleted": state.preferences.onboardingCompleted])
+            case "complete":
+                state.completeOnboarding()
+                return ok(["ok": true, "isOpen": false, "onboardingCompleted": true])
+            case "reset":
+                state.preferences.onboardingCompleted = false
+                let step = intArg("step") ?? 1
+                state.openOnboarding(step: step)
+                state.saveConfiguration()
+                return ok(["ok": true, "isOpen": true, "step": state.onboardingStep, "onboardingCompleted": false])
+            default:
+                return fail("action must be status, open, close, complete, or reset")
+            }
+
+        // 10. App Preferences & Driver
         case "get_preferences":
             return ok([
                 "launchAtLogin": state.preferences.launchAtLogin,
                 "autoCheckUpdates": state.preferences.autoCheckUpdates,
+                "onboardingCompleted": state.preferences.onboardingCompleted,
                 "apiPort": state.apiPort,
                 "isDevBuild": VoxCoreStorage.isDevBuild,
                 "dataDirectory": state.dataDirectory.path,
@@ -1069,6 +1157,10 @@ public enum VoxCoreMCPServer {
         case "set_preferences":
             if let launch = boolArg("launchAtLogin") { state.setLaunchAtLogin(launch) }
             if let auto = boolArg("autoCheckUpdates") { state.setAutoCheckUpdates(auto) }
+            if let done = boolArg("onboardingCompleted") {
+                state.preferences.onboardingCompleted = done
+                state.saveConfiguration()
+            }
             if let p = intArg("apiPort"), p >= 1024, p <= 65535 {
                 state.apiPort = UInt16(p)
                 state.saveConfiguration()
@@ -1116,7 +1208,7 @@ public enum VoxCoreMCPServer {
         try? JSONSerialization.data(withJSONObject: makeJSONRPCErrorObject(id: id, code: code, message: message))
     }
 
-    // MARK: - Tool Schema Definitions (47 Tools)
+    // MARK: - Tool Schema Definitions (50 Tools)
 
     private static func tool(_ name: String, _ desc: String, properties: [String: Any] = [:], required: [String] = []) -> [String: Any] {
         var schema: [String: Any] = ["type": "object", "properties": properties]
@@ -1348,10 +1440,27 @@ public enum VoxCoreMCPServer {
                 "query": prop("string", "Fallback name/model substring"),
                 "applyPreset": prop("boolean", "Apply the microphone's recommended DSP preset (default true)")
             ]),
-            tool("get_preferences", "Read app preferences (launchAtLogin, autoCheckUpdates, port, paths, driver status)."),
+            tool("list_interfaces", "List the 20 built-in studio audio interface profiles and auto-detection result for a hardware channel.", properties: [
+                "channelId": chID,
+                "query": prop("string", "Optional search filter"),
+                "brand": prop("string", "Optional brand filter (e.g. Focusrite, Elgato, RØDE)"),
+                "category": prop("string", "Optional filter", enumValues: ["Desktop", "Broadcast", "Rack", "Inline"])
+            ]),
+            tool("select_interface", "Assign a studio audio interface profile to a hardware mic channel (or clear manual override to auto-detect).", properties: [
+                "channelId": chID,
+                "interfaceId": prop("string", "Exact interface profile ID from list_interfaces"),
+                "query": prop("string", "Fallback brand/model substring"),
+                "clear": prop("boolean", "Clear manual override and revert to CoreAudio auto-detection")
+            ]),
+            tool("manage_onboarding", "Inspect, open, jump steps, close, complete, or reset the interactive 3-step Hardware Setup wizard.", properties: [
+                "action": prop("string", "Onboarding action", enumValues: ["status", "open", "close", "complete", "reset"]),
+                "step": prop("integer", "Optional wizard step (1, 2, or 3)")
+            ], required: ["action"]),
+            tool("get_preferences", "Read app preferences (launchAtLogin, autoCheckUpdates, onboardingCompleted, port, paths, driver status)."),
             tool("set_preferences", "Update app preferences.", properties: [
                 "launchAtLogin": prop("boolean", "Register/unregister login item"),
                 "autoCheckUpdates": prop("boolean", "Automatic Sparkle update checks"),
+                "onboardingCompleted": prop("boolean", "Mark first-run hardware onboarding completed or pending"),
                 "apiPort": prop("integer", "HTTP/WS/MCP port (takes effect on restart)")
             ]),
             tool("manage_driver", "Check status, install/update, or uninstall the VoxCoreAudio HAL virtual audio driver.", properties: [
