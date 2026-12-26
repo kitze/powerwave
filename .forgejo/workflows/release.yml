@@ -170,7 +170,7 @@ jobs:
             cp "$zip_sig" "$keep/"
           fi
 
-      - name: Publish release assets to private GitHub repo for ReleaseFlow
+      - name: Publish release assets to GitHub repo for ReleaseFlow
         if: steps.ver.outputs.variant == 'stable'
         shell: bash
         env:
@@ -181,8 +181,8 @@ jobs:
           unset GITHUB_TOKEN GH_TOKEN
           export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
           REPO="kitze/powerwave"
-          VIS="$(gh repo view "$REPO" --json visibility --jq '.visibility')"
-          [[ "$VIS" == "PRIVATE" ]] || { echo "::error::refusing to push to non-private repo $REPO ($VIS)"; exit 1; }
+          ACTIONS_ENABLED="$(gh api "repos/${REPO}/actions/permissions" --jq '.enabled')"
+          [[ "$ACTIONS_ENABLED" == "false" ]] || { echo "::error::refusing to push while GitHub Actions is enabled on $REPO"; exit 1; }
           if ! git -c credential.helper='!gh auth git-credential' ls-remote --exit-code --tags "https://github.com/${REPO}.git" "refs/tags/${TAG}" >/dev/null 2>&1; then
             git -c credential.helper='!gh auth git-credential' push "https://github.com/${REPO}.git" "HEAD:refs/tags/${TAG}"
           fi
