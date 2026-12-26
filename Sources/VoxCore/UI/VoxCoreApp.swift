@@ -1625,17 +1625,18 @@ public final class AppState: ObservableObject {
         micM.compGR = 3.4
         micM.deesserGR = 1.6
         micM.limiterGR = 0.8
-        let bins = Int(VOX_SPECTRUM_BINS)
+        let bins = max(1, MeterData().spectrum.count)
         let t = Date().timeIntervalSinceReferenceDate
         let pulse = Float(sin(t * 2.4) * 2.0)
         var spec = [Float](repeating: -82, count: bins)
         for i in 0..<bins {
             let f = Float(i) / Float(max(1, bins - 1))
-            let lowBody = expf(-powf((f - 0.22) / 0.14, 2)) * 46.0
-            let midFormant = expf(-powf((f - 0.50) / 0.18, 2)) * 42.0
-            let air = expf(-powf((f - 0.78) / 0.16, 2)) * 28.0
+            let lowBody: Float = expf(-powf((f - 0.22) / 0.14, 2)) * 46.0
+            let midFormant: Float = expf(-powf((f - 0.50) / 0.18, 2)) * 42.0
+            let air: Float = expf(-powf((f - 0.78) / 0.16, 2)) * 28.0
             let ripple = Float(sin(t * 3.1 + Double(i) * 0.45) * 2.2)
-            spec[i] = max(-86, min(-14, -74.0 + lowBody + midFormant + air + pulse + ripple))
+            let total: Float = -74.0 + lowBody + midFormant + air + pulse + ripple
+            spec[i] = max(-86.0, min(-14.0, total))
         }
         micM.spectrum = spec
 
