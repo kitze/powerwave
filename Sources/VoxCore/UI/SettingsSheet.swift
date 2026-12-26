@@ -524,14 +524,15 @@ public struct SettingsSheet: View {
 
         Section("Freedeck & Control Port") {
             LabeledContent("WebSocket") {
-                Text("ws://127.0.0.1:\(state.apiPort) · \(DriverInstaller.isFreedeckPluginInstalled ? "Installed" : "Not found") · \(state.wsClientsCount) client(s)")
+                Text("ws://127.0.0.1:\(String(state.apiPort)) · \(DriverInstaller.isFreedeckPluginInstalled ? "Installed" : "Not found") · \(state.wsClientsCount) client(s)")
                     .font(Theme.mono10)
                     .foregroundColor(Theme.text1)
             }
 
             LabeledContent("Control Port") {
                 HStack(spacing: 8) {
-                    TextField("48955", text: $ui.portDraft)
+                    TextField("", text: $ui.portDraft)
+                        .labelsHidden()
                         .textFieldStyle(.roundedBorder)
                         .font(Theme.mono11)
                         .frame(width: 84)
