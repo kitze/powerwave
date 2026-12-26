@@ -242,5 +242,6 @@ public struct ScrubbableWaveformLane: View {
         .frame(height: 70)
         .clipShape(shape)
         .overlay(shape.strokeBorder(Theme.hairline, lineWidth: 0.75))
+        .help("Click or drag anywhere along the \(label.lowercased()) waveform to scrub playback")
     }
 }

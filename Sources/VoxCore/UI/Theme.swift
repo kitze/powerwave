@@ -257,6 +257,7 @@ public struct StudioKnob: View {
     let onCommit: () -> Void
 
     @State private var dragStartValue: Float? = nil
+    @State private var localDragValue: Float? = nil
     @State private var showNumericPopover: Bool = false
     @State private var numericDraft: String = ""
 
@@ -288,10 +289,14 @@ public struct StudioKnob: View {
         self.onCommit = onCommit
     }
 
+    private var displayedValue: Float {
+        localDragValue ?? value
+    }
+
     private var span: Float { max(0.0001, range.upperBound - range.lowerBound) }
 
     private var normalized: Double {
-        let raw = Double(max(range.lowerBound, min(range.upperBound, value)) - range.lowerBound) / Double(span)
+        let raw = Double(max(range.lowerBound, min(range.upperBound, displayedValue)) - range.lowerBound) / Double(span)
         return invertedDisplay ? (1.0 - raw) : raw
     }
 
@@ -302,10 +307,10 @@ public struct StudioKnob: View {
     }
 
     private var formattedValue: String {
-        if unit == " dB" && bipolar && abs(value) >= 0.05 {
-            return String(format: "%+.\(decimals)f%@", value, unit)
+        if unit == " dB" && bipolar && abs(displayedValue) >= 0.05 {
+            return String(format: "%+.\(decimals)f%@", displayedValue, unit)
         }
-        return String(format: "%.\(decimals)f%@", value, unit)
+        return String(format: "%.\(decimals)f%@", displayedValue, unit)
     }
 
     public var body: some View {
@@ -386,10 +391,13 @@ public struct StudioKnob: View {
                         let isFine = NSEvent.modifierFlags.contains(.shift)
                         let travel: Double = isFine ? 1600.0 : 160.0
                         let nextNorm = startNorm + Double(-g.translation.height) / travel
-                        value = valueFromNormalized(nextNorm)
+                        let nextVal = valueFromNormalized(nextNorm)
+                        localDragValue = nextVal
+                        value = nextVal
                     }
                     .onEnded { _ in
                         dragStartValue = nil
+                        localDragValue = nil
                         onCommit()
                     }
             )

@@ -40,7 +40,7 @@ public struct ChannelStripView: View {
     let latencyMs: Double
     let skippedPlugins: [String]
     let onSelect: () -> Void
-    let onChange: () -> Void
+    let onChange: (Bool) -> Void
     let onDelete: (() -> Void)?
     let onUpdateAppGroup: (([TappedApp], String) -> Void)?
 
@@ -55,7 +55,7 @@ public struct ChannelStripView: View {
         latencyMs: Double = 0,
         skippedPlugins: [String] = [],
         onSelect: @escaping () -> Void,
-        onChange: @escaping () -> Void,
+        onChange: @escaping (Bool) -> Void,
         onDelete: (() -> Void)?,
         onUpdateAppGroup: (([TappedApp], String) -> Void)? = nil
     ) {
@@ -76,7 +76,7 @@ public struct ChannelStripView: View {
         let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
 
         VStack(spacing: 8) {
-            // 36pt Header
+            // 36pt Header (only clicking header selects channel in Studio so dragging faders never steals focus!)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     if channel.kind.isHardware {
@@ -102,7 +102,7 @@ public struct ChannelStripView: View {
                                 .foregroundColor(Theme.text2)
                         }
                         .buttonStyle(.plain)
-                        .help("Remove app channel")
+                        .help("Remove this channel from the mixer")
                     } else if errorMessage != nil {
                         Circle()
                             .fill(Theme.amber)
@@ -122,16 +122,20 @@ public struct ChannelStripView: View {
                 }
             }
             .frame(height: 36)
+            .contentShape(Rectangle())
+            .onTapGesture { onSelect() }
+            .help("Click to inspect & tune \(channel.name) in Studio")
 
             // Dual Mix Header Row: Headphones | Link | Stream
             HStack(spacing: 0) {
                 Image(systemName: "headphones")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(channel.mutedMonitor ? Theme.coral : Theme.cyan)
-                    .frame(width: 52)
+                    .frame(width: 44)
+                    .help("Headphones (Monitor) level — only what you hear")
                 Button(action: {
                     channel.setLinkMonitorStream(!channel.linkMonitorStream)
-                    onChange()
+                    onChange(false)
                 }) {
                     Image(systemName: channel.linkMonitorStream ? "link" : "link.badge.plus")
                         .font(.system(size: 10, weight: .semibold))
@@ -143,13 +147,14 @@ public struct ChannelStripView: View {
                         )
                 }
                 .buttonStyle(.plain)
-                .frame(width: 32)
+                .frame(width: 26)
                 .help(linkTooltip)
 
                 Image(systemName: "dot.radiowaves.left.and.right")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(channel.mutedStream ? Theme.coral : Theme.violet)
-                    .frame(width: 52)
+                    .frame(width: 44)
+                    .help("Stream output level — sent to VoxCore Stream for OBS / Castroom")
             }
 
             // Dual Faders + Center 32-seg Stereo LED Meter
@@ -159,28 +164,37 @@ public struct ChannelStripView: View {
                         get: { channel.volume(for: .monitor) },
                         set: {
                             channel.setVolume($0, for: .monitor)
-                            onChange()
+                            onChange(true)
                         }
                     ),
-                    accent: channel.mutedMonitor ? Theme.text2 : Theme.cyan
+                    accent: channel.mutedMonitor ? Theme.text2 : Theme.cyan,
+                    onEditingChanged: { editing in
+                        if !editing { onChange(false) }
+                    }
                 )
-                .frame(width: 52)
+                .frame(width: 44)
+                .help("Drag to adjust Headphones (Monitor) level · Shift-drag for fine control · Double-click for 0 dB")
 
                 ChannelLiveLED(meters: meters, channelID: channel.id)
                     .frame(width: 14)
-                    .frame(width: 32)
+                    .frame(width: 26)
+                    .help("Live stereo peak & RMS meter")
 
                 VerticalStudioFader(
                     value: Binding(
                         get: { channel.volume(for: .stream) },
                         set: {
                             channel.setVolume($0, for: .stream)
-                            onChange()
+                            onChange(true)
                         }
                     ),
-                    accent: channel.mutedStream ? Theme.text2 : Theme.violet
+                    accent: channel.mutedStream ? Theme.text2 : Theme.violet,
+                    onEditingChanged: { editing in
+                        if !editing { onChange(false) }
+                    }
                 )
-                .frame(width: 52)
+                .frame(width: 44)
+                .help("Drag to adjust Stream mix level · Shift-drag for fine control · Double-click for 0 dB")
             }
             .frame(minHeight: 220, maxHeight: .infinity)
 
@@ -190,80 +204,83 @@ public struct ChannelStripView: View {
                     .font(.system(size: 10, weight: .medium, design: .monospaced))
                     .foregroundColor(channel.mutedMonitor ? Theme.text2 : Theme.text1)
                     .monospacedDigit()
-                    .frame(width: 52)
+                    .frame(width: 44)
+                    .help("Current Headphones (Monitor) gain in dB")
 
                 ChannelLiveLUFS(meters: meters, channelID: channel.id)
-                    .frame(width: 32)
+                    .frame(width: 26)
+                    .help("Momentary loudness (ITU-R BS.1770 LUFS)")
 
                 Text(volumeLabel(channel.streamVolume))
                     .font(.system(size: 10, weight: .medium, design: .monospaced))
                     .foregroundColor(channel.mutedStream ? Theme.text2 : Theme.text1)
                     .monospacedDigit()
-                    .frame(width: 52)
+                    .frame(width: 44)
+                    .help("Current Stream mix gain in dB")
             }
 
-            // Independent Mute / Solo Buttons (44 x 30 pt targets)
+            // Independent Mute / Solo Buttons
             HStack(spacing: 4) {
                 Button(action: {
                     channel.mutedMonitor.toggle()
-                    onChange()
+                    onChange(false)
                 }) {
                     Image(systemName: channel.mutedMonitor ? "speaker.slash.fill" : "headphones")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundColor(channel.mutedMonitor ? Theme.coral : Theme.cyan)
-                        .frame(width: 44, height: 30)
+                        .frame(width: 39, height: 30)
                         .background(
                             channel.mutedMonitor ? Theme.coral.opacity(0.18) : Theme.controlSurface,
                             in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                         )
                 }
                 .buttonStyle(.plain)
-                .help("Mute Headphones (Monitor)")
+                .help(channel.mutedMonitor ? "Unmute in your headphones (Monitor bus)" : "Mute in your headphones (Stream stays live)")
 
                 Button(action: {
                     channel.solo.toggle()
-                    onChange()
+                    onChange(false)
                 }) {
                     Text("S")
                         .font(.system(size: 11, weight: .bold))
                         .foregroundColor(channel.solo ? Theme.windowBg : Theme.text2)
-                        .frame(width: 30, height: 30)
+                        .frame(width: 28, height: 30)
                         .background(
                             channel.solo ? Theme.amber : Theme.controlSurface,
                             in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                         )
                 }
                 .buttonStyle(.plain)
-                .help("Solo channel")
+                .help("Solo — monitor only this channel in your headphones")
 
                 Button(action: {
                     channel.mutedStream.toggle()
-                    onChange()
+                    onChange(false)
                 }) {
                     Image(systemName: channel.mutedStream ? "speaker.slash.fill" : "dot.radiowaves.left.and.right")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundColor(channel.mutedStream ? Theme.coral : Theme.violet)
-                        .frame(width: 44, height: 30)
+                        .frame(width: 39, height: 30)
                         .background(
                             channel.mutedStream ? Theme.coral.opacity(0.18) : Theme.controlSurface,
                             in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                         )
                 }
                 .buttonStyle(.plain)
-                .help("Mute Stream output")
+                .help(channel.mutedStream ? "Unmute on Stream output" : "Mute on Stream output (you still hear it)")
             }
 
             Divider()
                 .overlay(Theme.hairline)
 
-            // Compact Footer: Tap Mode (hardware) or FX count + MicFX Bus Popover
+            // Compact Footer: Tap Mode (hardware) or App Group + MicFX Bus Popover
             HStack(spacing: 6) {
                 if channel.kind.isHardware {
                     Menu {
                         ForEach(MonitorTapMode.allCases) { mode in
                             Button {
                                 channel.monitorTapMode = mode
-                                onChange()
+                                onChange(false)
                             } label: {
                                 if channel.monitorTapMode == mode {
                                     Label(mode.label, systemImage: "checkmark")
@@ -292,6 +309,7 @@ public struct ChannelStripView: View {
                     .menuStyle(.borderlessButton)
                     .menuIndicator(.hidden)
                     .fixedSize()
+                    .help("Monitor Tap Point — choose what you hear in headphones independently of Stream/MicFX (Raw, DSP Only, ≤5ms FX, or Full)")
                 } else {
                     let apps = channel.kind.tappedApps
                     let activeFX = channel.fxSlots.filter { !$0.bypassed }.count
@@ -310,7 +328,7 @@ public struct ChannelStripView: View {
                         .background(Theme.controlSurface.opacity(0.75), in: Capsule())
                     }
                     .buttonStyle(.plain)
-                    .help("Edit apps captured in this channel")
+                    .help("Add or remove apps combined into this channel")
                     .popover(isPresented: $showAppGroupPopover, arrowEdge: .bottom) {
                         AppGroupEditorPopover(
                             channelName: channel.name,
@@ -335,14 +353,14 @@ public struct ChannelStripView: View {
                         .background(Theme.controlSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
                 .buttonStyle(.plain)
-                .help("MicFX Bus Routing")
+                .help("MicFX send routing — level sent to the VoxCore MicFX virtual microphone")
                 .popover(isPresented: $showRoutingPopover, arrowEdge: .bottom) {
                     micFXRoutingPopover
                 }
             }
         }
-        .padding(10)
-        .frame(width: 156)
+        .padding(9)
+        .frame(width: 138)
         .frame(maxHeight: .infinity)
         .background {
             shape.fill(Theme.raisedSurface)
@@ -354,7 +372,6 @@ public struct ChannelStripView: View {
             shape.strokeBorder(isSelected ? accent : Theme.hairline, lineWidth: isSelected ? 1.5 : 0.75)
         }
         .contentShape(shape)
-        .onTapGesture { onSelect() }
     }
 
     private var micFXRoutingPopover: some View {
@@ -368,13 +385,14 @@ public struct ChannelStripView: View {
                 Spacer()
                 Button {
                     channel.mutedMicFX.toggle()
-                    onChange()
+                    onChange(false)
                 } label: {
                     Image(systemName: channel.mutedMicFX ? "speaker.slash.fill" : "speaker.wave.2.fill")
                         .font(.system(size: 11))
                         .foregroundColor(channel.mutedMicFX ? Theme.coral : Theme.emerald)
                 }
                 .buttonStyle(.plain)
+                .help(channel.mutedMicFX ? "Unmute send to VoxCore MicFX" : "Mute send to VoxCore MicFX")
             }
 
             StudioSliderRow(
@@ -383,13 +401,14 @@ public struct ChannelStripView: View {
                     get: { channel.micFXVolume },
                     set: {
                         channel.setVolume($0, for: .micFX)
-                        onChange()
+                        onChange(true)
                     }
                 ),
                 range: 0...1.5,
                 unit: "",
                 decimals: 2,
-                accent: channel.mutedMicFX ? Theme.text2 : Theme.emerald
+                accent: channel.mutedMicFX ? Theme.text2 : Theme.emerald,
+                onCommit: { onChange(false) }
             )
 
             Text(volumeLabel(channel.micFXVolume) + " dB")
@@ -537,16 +556,69 @@ private struct AppGroupEditorPopover: View {
     }
 }
 
-/// GarageBand-style perceptual vertical fader (unity 0 dB at 80% travel, max +3.52 dB)
+/// Dashed ghost lane pinned at the rightmost edge of the mixer deck for adding mics or app groups.
+public struct AddChannelGhostStrip: View {
+    let action: () -> Void
+    @State private var isHovering: Bool = false
+
+    public init(action: @escaping () -> Void) {
+        self.action = action
+    }
+
+    public var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        Button(action: action) {
+            VStack(spacing: 10) {
+                ZStack {
+                    Circle()
+                        .fill(isHovering ? Theme.cyan.opacity(0.18) : Theme.controlSurface.opacity(0.7))
+                        .frame(width: 34, height: 34)
+                    Image(systemName: "plus")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(isHovering ? Theme.cyan : Theme.text1)
+                }
+                VStack(spacing: 2) {
+                    Text("Add\nChannel")
+                        .font(.system(size: 12, weight: .semibold))
+                        .multilineTextAlignment(.center)
+                        .foregroundColor(isHovering ? Theme.text0 : Theme.text1)
+                    Text("Mic · Apps")
+                        .font(Theme.mono10)
+                        .foregroundColor(Theme.text2)
+                }
+            }
+            .frame(width: 84)
+            .frame(maxHeight: .infinity)
+            .background(
+                shape.fill(isHovering ? Theme.raisedSurface.opacity(0.65) : Theme.deckBg.opacity(0.35))
+            )
+            .overlay(
+                shape.strokeBorder(
+                    isHovering ? Theme.cyan.opacity(0.65) : Theme.hairline.opacity(1.6),
+                    style: StrokeStyle(lineWidth: 1.25, dash: [6, 5])
+                )
+            )
+            .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovering = $0 }
+        .help("Add a microphone or multi-app audio group channel (e.g. Spotify + Apple Music)")
+    }
+}
+
+/// GarageBand-style perceptual vertical fader with zero-jitter local drag tracking (unity 0 dB at 80% travel)
 public struct VerticalStudioFader: View {
     @Binding var value: Float // 0.0 ... 1.5 (unity = 1.0)
     let accent: Color
+    let onEditingChanged: ((Bool) -> Void)?
 
     @State private var dragStartNorm: Double? = nil
+    @State private var localDragGain: Float? = nil
 
-    public init(value: Binding<Float>, accent: Color) {
+    public init(value: Binding<Float>, accent: Color, onEditingChanged: ((Bool) -> Void)? = nil) {
         self._value = value
         self.accent = accent
+        self.onEditingChanged = onEditingChanged
     }
 
     /// Maps linear gain `0...1.5` into normalized fader travel `0...1` with unity `1.0` at `0.80`.
@@ -568,12 +640,13 @@ public struct VerticalStudioFader: View {
     }
 
     public var body: some View {
+        let activeGain = localDragGain ?? value
         GeometryReader { geo in
             let h = geo.size.height
             let w = geo.size.width
             let thumbH: CGFloat = 18
             let usableH = max(1, h - thumbH)
-            let norm = Self.gainToNorm(value)
+            let norm = Self.gainToNorm(activeGain)
             let thumbCenterY = thumbH * 0.5 + usableH * CGFloat(1.0 - norm)
             let unityY = thumbH * 0.5 + usableH * CGFloat(1.0 - 0.80)
 
@@ -618,6 +691,7 @@ public struct VerticalStudioFader: View {
                     }
                     .position(x: w / 2, y: thumbCenterY)
             }
+            .animation(localDragGain == nil ? .interactiveSpring(response: 0.16, dampingFraction: 0.86) : nil, value: value)
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 0)
@@ -625,21 +699,28 @@ public struct VerticalStudioFader: View {
                         let isFine = NSEvent.modifierFlags.contains(.shift)
                         if dragStartNorm == nil {
                             dragStartNorm = Self.gainToNorm(value)
+                            onEditingChanged?(true)
                         }
+                        let nextGain: Float
                         if isFine, let start = dragStartNorm {
                             let next = start + Double(-g.translation.height) / Double(usableH * 5.0)
-                            value = Self.normToGain(next)
+                            nextGain = Self.normToGain(next)
                         } else {
                             let rawNorm = 1.0 - Double(g.location.y - thumbH * 0.5) / Double(usableH)
-                            value = Self.normToGain(rawNorm)
+                            nextGain = Self.normToGain(rawNorm)
                         }
+                        localDragGain = nextGain
+                        value = nextGain
                     }
                     .onEnded { _ in
                         dragStartNorm = nil
+                        localDragGain = nil
+                        onEditingChanged?(false)
                     }
             )
             .onTapGesture(count: 2) {
                 value = 1.0
+                onEditingChanged?(false)
             }
         }
     }
@@ -672,7 +753,7 @@ public struct MasterBusFooterCell: View {
     @Binding var volume: Float
     @Binding var muted: Bool
     let meters: MeterBus
-    let onChange: () -> Void
+    let onChange: (Bool) -> Void
     let outputDevices: [CoreAudioDeviceInfo]?
     let selectedOutputUID: String?
     let onSelectOutput: ((String) -> Void)?
@@ -687,7 +768,7 @@ public struct MasterBusFooterCell: View {
         volume: Binding<Float>,
         muted: Binding<Bool>,
         meters: MeterBus,
-        onChange: @escaping () -> Void,
+        onChange: @escaping (Bool) -> Void,
         outputDevices: [CoreAudioDeviceInfo]? = nil,
         selectedOutputUID: String? = nil,
         onSelectOutput: ((String) -> Void)? = nil
@@ -746,6 +827,7 @@ public struct MasterBusFooterCell: View {
                     .menuStyle(.borderlessButton)
                     .menuIndicator(.hidden)
                     .fixedSize(horizontal: false, vertical: true)
+                    .help("Choose which headphones or speakers receive the Monitor mix")
                 } else {
                     Text(subtitle)
                         .font(.system(size: 11))
@@ -761,7 +843,7 @@ public struct MasterBusFooterCell: View {
                     .monospacedDigit()
                     .frame(width: 46, alignment: .trailing)
 
-                Button(action: { muted.toggle(); onChange() }) {
+                Button(action: { muted.toggle(); onChange(false) }) {
                     Image(systemName: muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
                         .font(.system(size: 11))
                         .foregroundColor(muted ? Theme.coral : Theme.text1)
@@ -772,18 +854,24 @@ public struct MasterBusFooterCell: View {
                         )
                 }
                 .buttonStyle(.plain)
+                .help(muted ? "Unmute \(title) master bus" : "Mute \(title) master bus")
             }
 
             HStack(spacing: 10) {
                 Slider(
-                    value: Binding(get: { Double(volume) }, set: { volume = Float($0); onChange() }),
-                    in: 0...1.5
+                    value: Binding(get: { Double(volume) }, set: { volume = Float($0); onChange(true) }),
+                    in: 0...1.5,
+                    onEditingChanged: { editing in
+                        if !editing { onChange(false) }
+                    }
                 )
                 .tint(muted ? Theme.text2 : accent)
                 .controlSize(.small)
+                .help("Master \(title) bus volume")
 
                 BusLiveLED(meters: meters, bus: bus)
                     .frame(width: 108, height: 10)
+                    .help("Live \(title) bus stereo peak meter")
             }
         }
         .padding(.horizontal, 16)

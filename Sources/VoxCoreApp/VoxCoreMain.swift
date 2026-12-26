@@ -43,12 +43,10 @@ struct VoxCoreApplication: App {
         .windowResizability(.contentMinSize)
         .commands {
             CommandMenu("View") {
-                Button("Tone") { state.selectedWorkspaceTab = .tone }
+                Button("Studio") { state.selectedWorkspaceTab = .studio }
                     .keyboardShortcut("1", modifiers: .command)
-                Button("Chain") { state.selectedWorkspaceTab = .chain }
-                    .keyboardShortcut("2", modifiers: .command)
                 Button("Voice Lab") { state.selectedWorkspaceTab = .voiceLab }
-                    .keyboardShortcut("3", modifiers: .command)
+                    .keyboardShortcut("2", modifiers: .command)
             }
             if !VoxCoreStorage.isDevBuild {
                 CommandGroup(after: .appInfo) {

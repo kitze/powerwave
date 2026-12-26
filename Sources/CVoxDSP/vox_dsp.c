@@ -409,11 +409,11 @@ static void vox_dsp_compute_fft(VoxChannelDSP *d) {
             if (mag > max_mag) max_mag = mag;
         }
         float db = clampf(lin_to_db(max_mag), -96.0f, 0.0f);
-        // Fast attack, smooth studio release
+        // Crisp attack, butter-smooth studio release for live vocal spectrum animation
         if (db > d->spectrum_smooth[b]) {
-            d->spectrum_smooth[b] = d->spectrum_smooth[b] * 0.35f + db * 0.65f;
+            d->spectrum_smooth[b] = d->spectrum_smooth[b] * 0.28f + db * 0.72f;
         } else {
-            d->spectrum_smooth[b] = d->spectrum_smooth[b] * 0.82f + db * 0.18f;
+            d->spectrum_smooth[b] = d->spectrum_smooth[b] * 0.80f + db * 0.20f;
         }
     }
 }

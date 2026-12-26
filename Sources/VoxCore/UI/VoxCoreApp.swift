@@ -15,8 +15,7 @@ public final class MeterBus: ObservableObject {
 }
 
 public enum WorkspaceTab: String, CaseIterable, Identifiable {
-    case tone = "Tone"
-    case chain = "Chain"
+    case studio = "Studio"
     case voiceLab = "Voice Lab"
 
     public var id: String { rawValue }
@@ -48,7 +47,7 @@ public final class AppState: ObservableObject {
     public let meters = MeterBus()
     public let voiceLabTelemetry = VoiceLabTelemetry()
 
-    @Published public var selectedWorkspaceTab: WorkspaceTab = .tone
+    @Published public var selectedWorkspaceTab: WorkspaceTab = .studio
 
     @Published public var channels: [ChannelModel] = []
     @Published public var selectedChannelID: String = "mic-1"
@@ -122,6 +121,7 @@ public final class AppState: ObservableObject {
     private var topologyDebounceWork: DispatchWorkItem?
     private var topologyFollowupWork: DispatchWorkItem?
     private var configSaveWorkItem: DispatchWorkItem?
+    private var broadcastWorkItem: DispatchWorkItem?
     private var auditionRenderTask: Task<Void, Never>?
     private var auditionANETask: Task<Void, Never>?
     private var cachedTakeARawL: [Float] = []
@@ -403,6 +403,18 @@ public final class AppState: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
     }
 
+    public func scheduleStateBroadcast() {
+        guard broadcastWorkItem == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.broadcastWorkItem = nil
+                self?.server.broadcastState()
+            }
+        }
+        broadcastWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.10, execute: work)
+    }
+
     public func importStableConfigIfDev() -> String {
         guard VoxCoreStorage.isDevBuild else { return "Only available in Dev builds." }
         do {
@@ -583,23 +595,31 @@ public final class AppState: ObservableObject {
         }
     }
 
-    public func channelDidMutate(_ ch: ChannelModel) {
+    public func channelDidMutate(_ ch: ChannelModel, liveDrag: Bool = false) {
         if let idx = channels.firstIndex(where: { $0.id == ch.id }) {
             channels[idx] = ch
         }
         engine.updateChannel(ch)
         channelErrors = engine.channelErrors
         scheduleConfigurationSave()
-        server.broadcastState()
+        if liveDrag {
+            scheduleStateBroadcast()
+        } else {
+            server.broadcastState()
+        }
     }
 
-    public func mastersDidMutate() {
+    public func mastersDidMutate(liveDrag: Bool = false) {
         engine.updateMasters(
             monVol: monitorMasterVolume, strVol: streamMasterVolume, mfxVol: micFXMasterVolume,
             monMute: monitorMasterMuted, strMute: streamMasterMuted, mfxMute: micFXMasterMuted
         )
         scheduleConfigurationSave()
-        server.broadcastState()
+        if liveDrag {
+            scheduleStateBroadcast()
+        } else {
+            server.broadcastState()
+        }
     }
 
     public func setMonitorOutput(_ uid: String) {
@@ -1219,10 +1239,10 @@ public final class AppState: ObservableObject {
         pb.setString(take.folderURL.path, forType: .string)
     }
 
-    // MARK: - 24fps Isolated Lock-Free Meter Polling (pauses when window is hidden!)
+    // MARK: - 30fps Isolated Lock-Free Meter Polling (pauses when window is hidden!)
     private func startMeterLoop() {
         meterTimer?.invalidate()
-        meterTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 24.0, repeats: true) { [weak self] _ in
+        meterTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self = self else { return }
                 let hasVisibleWindow = NSApp.windows.contains { $0.isVisible && !$0.isMiniaturized && $0.frame.width > 200 }
@@ -1305,7 +1325,7 @@ public final class AppState: ObservableObject {
               let cfg = try? JSONDecoder().decode(AppConfiguration.self, from: data),
               !cfg.channels.isEmpty else { return false }
         channels = cfg.channels
-        selectedChannelID = cfg.channels[0].id
+        selectedChannelID = cfg.channels.first(where: { $0.kind.isHardware })?.id ?? cfg.channels[0].id
         monitorOutputUID = cfg.monitorOutputUID
         bufferFrames = cfg.bufferFrames
         sampleRate = cfg.sampleRate
@@ -1671,11 +1691,10 @@ public final class AppState: ObservableObject {
                 return ["ok": false, "error": "Missing tab"]
             }
             switch tabStr.lowercased() {
-            case "tone": selectedWorkspaceTab = .tone
-            case "chain": selectedWorkspaceTab = .chain
+            case "studio", "tone", "chain": selectedWorkspaceTab = .studio
             case "voicelab", "voice_lab", "voice lab": selectedWorkspaceTab = .voiceLab
             default:
-                return ["ok": false, "error": "Invalid tab (expected tone, chain, or voiceLab)"]
+                return ["ok": false, "error": "Invalid tab (expected studio or voiceLab)"]
             }
             return ["ok": true, "state": buildAPISnapshot()]
 
@@ -1772,16 +1791,19 @@ public struct MainConsoleView: View {
                 .fill(Theme.hairline)
                 .frame(height: 0.75)
 
-            // Main Split: Permanent Dual-Mix Mixer Deck (508pt) + Right Workspace
-            HStack(spacing: 0) {
-                mixerDeck
-                    .frame(width: 508)
-                    .background(Theme.deckBg)
-                    .overlay(Rectangle().fill(Theme.hairline).frame(width: 0.75), alignment: .trailing)
+            // Main Split: Horizontally Scrollable Dual-Mix Mixer Deck + Right Workspace
+            GeometryReader { geo in
+                let deckWidth = min(540, max(440, geo.size.width * 0.46))
+                HStack(spacing: 0) {
+                    mixerDeck
+                        .frame(width: deckWidth)
+                        .background(Theme.deckBg)
+                        .overlay(Rectangle().fill(Theme.hairline).frame(width: 0.75), alignment: .trailing)
 
-                rightWorkspace
-                    .frame(minWidth: 560, maxWidth: .infinity, maxHeight: .infinity)
-                    .background(Theme.windowBg)
+                    rightWorkspace
+                        .frame(minWidth: 540, maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Theme.windowBg)
+                }
             }
 
             Rectangle()
@@ -1835,17 +1857,6 @@ public struct MainConsoleView: View {
                             .padding(.vertical, 1.5)
                             .background(Theme.amber.opacity(0.16), in: Capsule())
                     }
-                    Button {
-                        state.showAddApp = true
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundColor(Theme.text1)
-                            .frame(width: 26, height: 24)
-                            .background(Theme.controlSurface.opacity(0.75), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                    .help("Add App Channel")
                 }
                 .padding(.leading, 84)
 
@@ -1872,6 +1883,7 @@ public struct MainConsoleView: View {
                         .voxGlass(radius: 12)
                     }
                     .buttonStyle(.plain)
+                    .help("Audio engine diagnostics (sample rate, latency, CPU, XRuns)")
                     .popover(isPresented: $showDiagnosticsPopover, arrowEdge: .bottom) {
                         diagnosticsPopover
                     }
@@ -1903,7 +1915,7 @@ public struct MainConsoleView: View {
                 .padding(.trailing, 14)
             }
 
-            // Dead-center Tone · Chain · Voice Lab Liquid Glass Tab Switcher
+            // Dead-center Studio · Voice Lab Liquid Glass Tab Switcher
             VoxGlassGroup {
                 HStack(spacing: 2) {
                     ForEach(WorkspaceTab.allCases) { tab in
@@ -1914,7 +1926,7 @@ public struct MainConsoleView: View {
                             Text(tab.rawValue)
                                 .font(.system(size: 12, weight: selected ? .semibold : .medium))
                                 .foregroundColor(selected ? Theme.text0 : Theme.text1)
-                                .padding(.horizontal, 14)
+                                .padding(.horizontal, 18)
                                 .padding(.vertical, 5)
                                 .background(
                                     selected ? Theme.controlSurface : Color.clear,
@@ -1922,6 +1934,7 @@ public struct MainConsoleView: View {
                                 )
                         }
                         .buttonStyle(.plain)
+                        .help(tab == .studio ? "Studio — live spectrum, EQ, smart knobs & 8-stage DSP chain (⌘1)" : "Voice Lab — record takes, scrub waveforms & audition presets (⌘2)")
                     }
                 }
                 .padding(3)
@@ -1972,6 +1985,7 @@ public struct MainConsoleView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .help("Re-enumerate CoreAudio devices and restart all input/output streams")
                 Spacer()
                 Button("Settings") {
                     showDiagnosticsPopover = false
@@ -1991,8 +2005,8 @@ public struct MainConsoleView: View {
     // MARK: - Permanent Dual-Mix Channel Deck
 
     private var mixerDeck: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
+        ScrollView(.horizontal, showsIndicators: true) {
+            HStack(spacing: 6) {
                 ForEach($state.channels) { $ch in
                     let breakdown = state.engine.latencyBreakdown(forChannel: ch.id, channelModel: ch)
                     ChannelStripView(
@@ -2003,15 +2017,20 @@ public struct MainConsoleView: View {
                         latencyMs: breakdown.monitorTotalMs,
                         skippedPlugins: breakdown.monitorSkippedPlugins,
                         onSelect: { state.selectedChannelID = ch.id },
-                        onChange: { state.channelDidMutate(ch) },
+                        onChange: { liveDrag in state.channelDidMutate(ch, liveDrag: liveDrag) },
                         onDelete: ch.kind.isHardware ? nil : { state.removeChannel(ch.id) },
                         onUpdateAppGroup: ch.kind.isHardware ? nil : { apps, newName in
                             state.updateAppTapChannel(channelID: ch.id, apps: apps, name: newName)
                         }
                     )
                 }
+
+                AddChannelGhostStrip {
+                    state.showAddApp = true
+                }
             }
-            .padding(12)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 10)
         }
     }
 
@@ -2021,11 +2040,10 @@ public struct MainConsoleView: View {
     private var rightWorkspace: some View {
         if let idx = state.channels.firstIndex(where: { $0.id == state.selectedChannelID }) {
             switch state.selectedWorkspaceTab {
-            case .tone, .chain:
+            case .studio:
                 VoiceStudioView(
                     state: state,
                     channel: $state.channels[idx],
-                    mode: state.selectedWorkspaceTab,
                     onOpenPluginBrowser: { state.showPluginBrowser = true }
                 )
             case .voiceLab:
@@ -2053,7 +2071,7 @@ public struct MainConsoleView: View {
                 volume: $state.monitorMasterVolume,
                 muted: $state.monitorMasterMuted,
                 meters: state.meters,
-                onChange: { state.mastersDidMutate() },
+                onChange: { liveDrag in state.mastersDidMutate(liveDrag: liveDrag) },
                 outputDevices: state.outputDevices,
                 selectedOutputUID: state.monitorOutputUID,
                 onSelectOutput: { state.setMonitorOutput($0) }
@@ -2071,7 +2089,7 @@ public struct MainConsoleView: View {
                 volume: $state.streamMasterVolume,
                 muted: $state.streamMasterMuted,
                 meters: state.meters,
-                onChange: { state.mastersDidMutate() }
+                onChange: { liveDrag in state.mastersDidMutate(liveDrag: liveDrag) }
             )
 
             Rectangle().fill(Theme.hairline).frame(width: 0.75)
@@ -2086,7 +2104,7 @@ public struct MainConsoleView: View {
                 volume: $state.micFXMasterVolume,
                 muted: $state.micFXMasterMuted,
                 meters: state.meters,
-                onChange: { state.mastersDidMutate() }
+                onChange: { liveDrag in state.mastersDidMutate(liveDrag: liveDrag) }
             )
         }
     }

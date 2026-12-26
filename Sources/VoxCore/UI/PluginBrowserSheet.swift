@@ -100,12 +100,16 @@ public struct PluginBrowserSheet: View {
 }
 
 private final class TapPickerUIState: ObservableObject {
+    @Published var mode: String = "APPS"
     @Published var apps: [RunningAudioApp] = []
     @Published var selectedBundleIDs: Set<String> = []
     @Published var groupName: String = ""
+    @Published var selectedDeviceUID: String = ""
+    @Published var inputMode: HardwareInputMode = .monoCh1
+    @Published var hwName: String = ""
 }
 
-/// Native macOS CoreAudio Process Tap Picker — single app OR multi-app group channel!
+/// Unified Add Channel sheet — Multi-App Process Tap group OR Hardware Mic input!
 public struct AddAppTapSheet: View {
     @ObservedObject var state: AppState
     @Environment(\.dismiss) private var dismiss
@@ -119,23 +123,51 @@ public struct AddAppTapSheet: View {
     ]
 
     public var body: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 12) {
             HStack {
-                Text("Add App Audio Channel")
-                    .font(.system(size: 14, weight: .bold))
+                Text("Add Channel")
+                    .font(.system(size: 15, weight: .semibold))
                     .foregroundColor(Theme.text0)
                 Spacer()
-                Button("Refresh") {
-                    AppIconCache.shared.resetMissing()
-                    ui.apps = CoreAudioDevices.runningAppsForTapping()
+                Picker("", selection: $ui.mode) {
+                    Text("App Group").tag("APPS")
+                    Text("Hardware Mic").tag("HW")
                 }
-                .buttonStyle(.bordered)
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(width: 210)
                 .controlSize(.small)
                 Button("Close") { dismiss() }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
             }
 
+            if ui.mode == "APPS" {
+                appGroupTab
+            } else {
+                hardwareMicTab
+            }
+        }
+        .padding(16)
+        .frame(width: 560, height: 500)
+        .background(Theme.bg1)
+        .preferredColorScheme(.dark)
+        .onAppear {
+            if ui.selectedDeviceUID.isEmpty, let first = state.inputDevices.first {
+                ui.selectedDeviceUID = first.uid
+                ui.hwName = first.name
+            }
+            Task.detached(priority: .userInitiated) {
+                let apps = CoreAudioDevices.runningAppsForTapping()
+                await MainActor.run {
+                    ui.apps = apps
+                }
+            }
+        }
+    }
+
+    private var appGroupTab: some View {
+        VStack(spacing: 10) {
             HStack(spacing: 6) {
                 ForEach(templates, id: \.name) { tmpl in
                     Button(tmpl.name) {
@@ -144,8 +176,15 @@ public struct AddAppTapSheet: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
+                    .help("Quick-select apps for a \(tmpl.name) channel")
                 }
                 Spacer()
+                Button("Refresh") {
+                    AppIconCache.shared.resetMissing()
+                    ui.apps = CoreAudioDevices.runningAppsForTapping()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
             }
 
             List(ui.apps) { app in
@@ -163,6 +202,7 @@ public struct AddAppTapSheet: View {
                             .foregroundColor(checked ? Theme.cyan : Theme.text2)
                     }
                     .buttonStyle(.plain)
+                    .help("Include \(app.name) in a multi-app group")
 
                     AppIconStackView(
                         apps: [TappedApp(bundleID: app.bundleID, appName: app.name)],
@@ -192,6 +232,7 @@ public struct AddAppTapSheet: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .help("Create a channel capturing only \(app.name)")
                 }
             }
             .listStyle(.inset)
@@ -212,16 +253,92 @@ public struct AddAppTapSheet: View {
                     .buttonStyle(.borderedProminent)
                     .tint(Theme.cyan)
                     .controlSize(.small)
+                    .help("Create one mixer strip combining all selected apps")
                 }
                 .padding(.top, 2)
             }
         }
-        .padding(14)
-        .frame(width: 540, height: 480)
-        .background(Theme.bg1)
-        .preferredColorScheme(.dark)
-        .onAppear {
-            ui.apps = CoreAudioDevices.runningAppsForTapping()
+    }
+
+    private var hardwareMicTab: some View {
+        let selectedDev = state.inputDevices.first { $0.uid == ui.selectedDeviceUID }
+        let detection = selectedDev.map {
+            MicrophoneLibrary.detect(deviceName: $0.name, manufacturer: $0.manufacturer, uid: $0.uid)
         }
+
+        return Form {
+            Section("Input Device") {
+                Picker("Device", selection: Binding(
+                    get: { ui.selectedDeviceUID },
+                    set: { uid in
+                        ui.selectedDeviceUID = uid
+                        if let dev = state.inputDevices.first(where: { $0.uid == uid }) {
+                            ui.hwName = dev.name
+                        }
+                    }
+                )) {
+                    ForEach(state.inputDevices) { dev in
+                        Text(dev.name).tag(dev.uid)
+                    }
+                }
+
+                Picker("Channels", selection: $ui.inputMode) {
+                    ForEach(HardwareInputMode.allCases) { m in
+                        Text(m.rawValue).tag(m)
+                    }
+                }
+
+                TextField("Strip Name", text: $ui.hwName)
+                    .textFieldStyle(.roundedBorder)
+            }
+
+            if let det = detection {
+                Section("Detected Hardware") {
+                    switch det {
+                    case .exactMic(let profile, _):
+                        HStack(spacing: 10) {
+                            MicThumbnailView(profile: profile, size: 38, cornerRadius: 8)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(profile.displayName)
+                                    .font(.system(size: 12, weight: .semibold))
+                                Text(profile.tagline)
+                                    .font(Theme.mono10)
+                                    .foregroundColor(Theme.text2)
+                                    .lineLimit(2)
+                            }
+                        }
+                    case .xlrInterface(let iface, _, _, _):
+                        Label("\(iface) — pick your XLR mic in Studio after adding", systemImage: "cable.connector")
+                            .font(.system(size: 11))
+                            .foregroundColor(Theme.cyan)
+                    case .generic(let name):
+                        Text(name)
+                            .font(.system(size: 11))
+                            .foregroundColor(Theme.text2)
+                    }
+                }
+            }
+
+            Section {
+                HStack {
+                    Spacer()
+                    Button("Add Hardware Channel") {
+                        guard !ui.selectedDeviceUID.isEmpty else { return }
+                        let label = ui.hwName.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let finalName = label.isEmpty ? (selectedDev?.name ?? "Mic") : label
+                        let added = state.addHardwareChannel(deviceUID: ui.selectedDeviceUID, inputMode: ui.inputMode, name: finalName)
+                        if case .exactMic(let profile, _) = detection {
+                            state.selectMicrophoneProfile(profile, forChannelID: added.id, applyPreset: true)
+                        }
+                        dismiss()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(Theme.cyan)
+                    .disabled(ui.selectedDeviceUID.isEmpty)
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
     }
 }

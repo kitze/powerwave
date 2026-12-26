@@ -325,14 +325,16 @@ public enum CoreAudioDevices {
 
         for app in NSWorkspace.shared.runningApplications {
             guard let bid = app.bundleIdentifier,
-                  let name = app.localizedName,
+                  let rawName = app.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawName.isEmpty,
                   !bid.isEmpty,
+                  !bid.hasSuffix("UIService"),
                   bid != selfBid,
                   !seen.contains(bid) else { continue }
             let isAudio = activeBids.contains(bid)
             if app.activationPolicy == .regular || isAudio {
                 seen.insert(bid)
-                apps.append(RunningAudioApp(bundleID: bid, name: name, pid: app.processIdentifier, isActiveAudio: isAudio))
+                apps.append(RunningAudioApp(bundleID: bid, name: rawName, pid: app.processIdentifier, isActiveAudio: isAudio))
             }
         }
 

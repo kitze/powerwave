@@ -82,85 +82,103 @@ private enum ChainStage: String, CaseIterable, Identifiable {
     }
 }
 
-/// GarageBand-inspired Tone (Smart Controls + EQ) & Chain (Ordered Signal Path) Workspace
+/// Unified GarageBand-inspired Studio workspace:
+/// Spectrum & 4-Band EQ + 5 Smart Knobs + Voice Isolation on top,
+/// collapsible 8-stage Pro-Audio Signal Chain directly underneath.
 public struct VoiceStudioView: View {
     @ObservedObject var state: AppState
     @Binding var channel: ChannelModel
-    let mode: WorkspaceTab
     let onOpenPluginBrowser: () -> Void
 
-    @State private var expandedStage: ChainStage? = .compressor
+    @State private var expandedStage: ChainStage? = nil
     @State private var showSavePresetPopover: Bool = false
     @State private var newPresetName: String = ""
 
     public init(
         state: AppState,
         channel: Binding<ChannelModel>,
-        mode: WorkspaceTab,
         onOpenPluginBrowser: @escaping () -> Void
     ) {
         self._state = ObservedObject(wrappedValue: state)
         self._channel = channel
-        self.mode = mode
         self.onOpenPluginBrowser = onOpenPluginBrowser
     }
 
     public var body: some View {
-        Group {
-            if mode == .chain {
-                chainWorkspace
-            } else {
-                toneWorkspace
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                channelHeaderBar
+
+                if let err = state.channelErrors[channel.id] {
+                    errorBanner(err)
+                }
+
+                if channel.kind.isHardware {
+                    micHardwareCard
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        HStack(spacing: 6) {
+                            ProAudioGlyph(kind: .eq, color: Theme.cyan, size: 13)
+                            Text("Spectrum & EQ")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(Theme.text1)
+                        }
+                        .help("Real-time 2048-pt FFT speaking analyzer with interactive 4-band parametric EQ")
+                        Spacer()
+                        LiveLevelHeader(meters: state.meters, channelID: channel.id)
+                    }
+                    SpectrumEQView(
+                        dsp: $channel.dsp,
+                        meters: state.meters,
+                        channelID: channel.id,
+                        sampleRate: state.sampleRate,
+                        height: channel.kind.isHardware ? 200 : 216,
+                        onCommit: { state.channelDidMutate(channel, liveDrag: true) }
+                    )
+                }
+
+                smartControlsPanel
+
+                if channel.kind.isHardware {
+                    voiceIsolationRow
+                }
+
+                Divider()
+                    .overlay(Theme.hairline)
+                    .padding(.top, 4)
+
+                HStack {
+                    Text("Signal Chain")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(Theme.text1)
+                    Text("8 Stages · Pre-Fader Order")
+                        .font(Theme.mono10)
+                        .foregroundColor(Theme.text2)
+                    Spacer()
+                    if expandedStage != nil {
+                        Button("Collapse") {
+                            withAnimation(.easeInOut(duration: 0.16)) { expandedStage = nil }
+                        }
+                        .buttonStyle(.plain)
+                        .font(Theme.mono10)
+                        .foregroundColor(Theme.text2)
+                        .help("Collapse expanded DSP stage details")
+                    }
+                }
+                .padding(.top, 2)
+
+                VStack(spacing: 7) {
+                    ForEach(ChainStage.allCases) { stage in
+                        chainStageCard(stage)
+                    }
+                }
             }
+            .padding(18)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(Theme.windowBg)
-    }
-
-    // MARK: - Tone Workspace (Fits cleanly without scrolling at 1080 x 700)
-
-    private var toneWorkspace: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            channelHeaderBar
-
-            if let err = state.channelErrors[channel.id] {
-                errorBanner(err)
-            }
-
-            if channel.kind.isHardware {
-                micHardwareCard
-            }
-
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    HStack(spacing: 6) {
-                        ProAudioGlyph(kind: .eq, color: Theme.cyan, size: 13)
-                        Text("Spectrum & EQ")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundColor(Theme.text1)
-                    }
-                    Spacer()
-                    LiveLevelHeader(meters: state.meters, channelID: channel.id)
-                }
-                SpectrumEQView(
-                    dsp: $channel.dsp,
-                    meters: state.meters,
-                    channelID: channel.id,
-                    sampleRate: state.sampleRate,
-                    height: channel.kind.isHardware ? 196 : 224,
-                    onCommit: { state.channelDidMutate(channel) }
-                )
-            }
-
-            smartControlsPanel
-
-            if channel.kind.isHardware {
-                voiceIsolationRow
-            }
-
-            Spacer(minLength: 0)
-        }
-        .padding(18)
     }
 
     private var micHardwareCard: some View {
@@ -257,6 +275,7 @@ public struct VoiceStudioView: View {
                 .labelsHidden()
                 .frame(maxWidth: 160)
                 .controlSize(.small)
+                .help("Select the hardware microphone or audio interface for this channel")
 
                 Picker("", selection: Binding(
                     get: { inputMode },
@@ -272,6 +291,7 @@ public struct VoiceStudioView: View {
                 .labelsHidden()
                 .frame(maxWidth: 96)
                 .controlSize(.small)
+                .help("Choose which input jack(s) to capture (e.g. Ch 1 Mono → Center for Scarlett SM7B)")
             }
 
             Spacer()
@@ -310,6 +330,7 @@ public struct VoiceStudioView: View {
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
             .fixedSize()
+            .help("Switch or save a complete voice preset (updates EQ, dynamics & Voice Isolation)")
             .popover(isPresented: $showSavePresetPopover, arrowEdge: .bottom) {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Save Custom Preset")
@@ -335,27 +356,32 @@ public struct VoiceStudioView: View {
                 .background(Theme.raisedSurface)
             }
 
+            let isAppPassThrough = !channel.kind.isHardware && channel.dsp.bypassAll
             Button {
                 channel.dsp.bypassAll.toggle()
                 state.channelDidMutate(channel)
             } label: {
                 HStack(spacing: 5) {
                     Circle()
-                        .fill(channel.dsp.bypassAll ? Theme.coral : Theme.emerald)
+                        .fill(isAppPassThrough ? Theme.text2 : (channel.dsp.bypassAll ? Theme.coral : Theme.emerald))
                         .frame(width: 7, height: 7)
-                    Text(channel.dsp.bypassAll ? "Bypassed" : "DSP On")
+                    Text(isAppPassThrough ? "Pass-Through" : (channel.dsp.bypassAll ? "DSP Bypassed" : "DSP On"))
                         .font(.system(size: 12, weight: .medium))
-                        .foregroundColor(channel.dsp.bypassAll ? Theme.coral : Theme.text0)
+                        .foregroundColor(isAppPassThrough ? Theme.text1 : (channel.dsp.bypassAll ? Theme.coral : Theme.text0))
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
                 .background(
-                    channel.dsp.bypassAll ? Theme.coral.opacity(0.16) : Theme.controlSurface,
+                    isAppPassThrough
+                        ? Theme.controlSurface
+                        : (channel.dsp.bypassAll ? Theme.coral.opacity(0.16) : Theme.controlSurface),
                     in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                 )
             }
             .buttonStyle(.plain)
-            .help("Bypass or enable the entire DSP processing chain (HPF, Gate, EQ, De-Esser, Comp, Limiter)")
+            .help(isAppPassThrough
+                ? "Clean pass-through (no EQ/dynamics on this app channel) — click to enable DSP processing"
+                : "Toggle all built-in DSP processing (HPF, Gate, EQ, De-Esser, Comp, Limiter) on or off")
         }
         .frame(height: 40)
     }
@@ -530,6 +556,7 @@ public struct VoiceStudioView: View {
             .labelsHidden()
             .toggleStyle(.switch)
             .controlSize(.small)
+            .help("Enable Apple Neural Engine background noise & reverb removal (adds 76 ms on Stream/MicFX; skipped automatically on DSP Only Monitor)")
 
             if channel.voiceIsolationEnabled {
                 Slider(
@@ -537,14 +564,18 @@ public struct VoiceStudioView: View {
                         get: { Double(channel.voiceIsolationStrength) },
                         set: {
                             channel.voiceIsolationStrength = Float($0)
-                            state.channelDidMutate(channel)
+                            state.channelDidMutate(channel, liveDrag: true)
                         }
                     ),
-                    in: 0.1...1.0
+                    in: 0.1...1.0,
+                    onEditingChanged: { editing in
+                        if !editing { state.channelDidMutate(channel, liveDrag: false) }
+                    }
                 )
                 .tint(Theme.violet)
                 .frame(maxWidth: 160)
                 .controlSize(.small)
+                .help("Voice Isolation wet/dry intensity")
 
                 Text("\(Int((channel.voiceIsolationStrength * 100).rounded()))%")
                     .font(Theme.mono11)
@@ -562,31 +593,12 @@ public struct VoiceStudioView: View {
             }
         }
         .padding(.horizontal, 14)
-        .frame(height: 48)
+        .frame(height: 46)
         .background(Theme.raisedSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 0.75))
     }
 
-    // MARK: - Chain Workspace (Ordered Vertical Signal Path)
-
-    private var chainWorkspace: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                channelHeaderBar
-
-                if let err = state.channelErrors[channel.id] {
-                    errorBanner(err)
-                }
-
-                VStack(spacing: 8) {
-                    ForEach(ChainStage.allCases) { stage in
-                        chainStageCard(stage)
-                    }
-                }
-            }
-            .padding(20)
-        }
-    }
+    // MARK: - Chain Stage Card & Detail
 
     private func chainStageCard(_ stage: ChainStage) -> some View {
         let isExpanded = expandedStage == stage
@@ -852,6 +864,7 @@ public struct VoiceStudioView: View {
                                 .frame(width: 8, height: 8)
                         }
                         .buttonStyle(.plain)
+                        .help(slot.bypassed ? "Enable \(slot.plugin.name)" : "Bypass \(slot.plugin.name)")
 
                         Text(slot.plugin.format.rawValue)
                             .font(.system(size: 9, weight: .bold, design: .monospaced))
@@ -876,6 +889,7 @@ public struct VoiceStudioView: View {
                         .buttonStyle(.plain)
                         .disabled(idx == 0)
                         .foregroundColor(idx == 0 ? Theme.text2.opacity(0.3) : Theme.text1)
+                        .help("Move plugin earlier in the signal chain")
 
                         Button { state.moveFXSlot(channelID: channel.id, slotID: slot.id, direction: 1) } label: {
                             Image(systemName: "chevron.down").font(.system(size: 9))
@@ -883,12 +897,14 @@ public struct VoiceStudioView: View {
                         .buttonStyle(.plain)
                         .disabled(idx == channel.fxSlots.count - 1)
                         .foregroundColor(idx == channel.fxSlots.count - 1 ? Theme.text2.opacity(0.3) : Theme.text1)
+                        .help("Move plugin later in the signal chain")
 
                         Button("Editor") {
                             state.openPluginUI(channelID: channel.id, slotID: slot.id)
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.mini)
+                        .help("Open \(slot.plugin.name)'s native plugin editor window")
 
                         Button { state.removeFXSlot(channelID: channel.id, slotID: slot.id) } label: {
                             Image(systemName: "trash")
@@ -896,6 +912,7 @@ public struct VoiceStudioView: View {
                                 .foregroundColor(Theme.coral)
                         }
                         .buttonStyle(.plain)
+                        .help("Remove \(slot.plugin.name) from this channel")
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)

@@ -6,34 +6,97 @@ private final class EQDragState: ObservableObject {
     @Published var selectedBand: Int? = nil
 }
 
-/// Isolated pure-Canvas 2048-pt FFT spectrum layer — zero layout invalidation at 24fps
+/// Isolated pure-Canvas 2048-pt FFT spectrum layer with smooth Bezier contour + decaying peak-hold ghost line.
 private struct LiveFFTCanvas: View {
     @ObservedObject var meters: MeterBus
     let channelID: String
+    @State private var peakHoldDb: [Float] = Array(repeating: -96, count: 96)
+
+    private let minDisplayDb: Float = -84.0
+    private let maxDisplayDb: Float = -6.0
 
     var body: some View {
         let spectrumDb = (meters.channelMeters[channelID] ?? MeterData()).spectrum
         Canvas { ctx, sz in
             guard spectrumDb.count > 4 else { return }
-            var specPath = Path()
-            specPath.move(to: CGPoint(x: 0, y: sz.height))
-            for i in 0..<spectrumDb.count {
-                let x = (CGFloat(i) / CGFloat(spectrumDb.count - 1)) * sz.width
-                let db = max(-90.0, min(0.0, spectrumDb[i]))
-                let y = sz.height * (1.0 - CGFloat((db + 90.0) / 90.0))
-                specPath.addLine(to: CGPoint(x: x, y: y))
+            let count = spectrumDb.count
+            let spanDb = maxDisplayDb - minDisplayDb
+
+            func point(at i: Int, db rawDb: Float) -> CGPoint {
+                let x = (CGFloat(i) / CGFloat(count - 1)) * sz.width
+                let clamped = max(minDisplayDb, min(maxDisplayDb, rawDb))
+                let norm = (clamped - minDisplayDb) / spanDb
+                return CGPoint(x: x, y: sz.height * (1.0 - CGFloat(norm)))
             }
-            specPath.addLine(to: CGPoint(x: sz.width, y: sz.height))
-            specPath.closeSubpath()
+
+            func smoothLine(values: [Float]) -> Path {
+                var p = Path()
+                let pts = (0..<count).map { point(at: $0, db: values[$0]) }
+                p.move(to: pts[0])
+                for i in 1..<pts.count {
+                    let prev = pts[i - 1]
+                    let curr = pts[i]
+                    let mid = CGPoint(x: (prev.x + curr.x) * 0.5, y: (prev.y + curr.y) * 0.5)
+                    p.addQuadCurve(to: mid, control: prev)
+                }
+                if let last = pts.last {
+                    p.addLine(to: last)
+                }
+                return p
+            }
+
+            // Peak-hold ghost line (renders only when meaningful energy exists)
+            let peakMax = peakHoldDb.prefix(count).max() ?? -96
+            if peakMax > minDisplayDb + 2.0 {
+                let paddedPeaks = (0..<count).map { i in i < peakHoldDb.count ? peakHoldDb[i] : minDisplayDb }
+                let ghostPath = smoothLine(values: paddedPeaks)
+                ctx.stroke(
+                    ghostPath,
+                    with: .color(Theme.cyan.opacity(0.30)),
+                    style: StrokeStyle(lineWidth: 1.0, lineCap: .round, lineJoin: .round)
+                )
+            }
+
+            // Main smooth live spectrum fill + luminous top contour
+            let linePath = smoothLine(values: spectrumDb)
+            var fillPath = linePath
+            fillPath.addLine(to: CGPoint(x: sz.width, y: sz.height))
+            fillPath.addLine(to: CGPoint(x: 0, y: sz.height))
+            fillPath.closeSubpath()
 
             ctx.fill(
-                specPath,
+                fillPath,
                 with: .linearGradient(
-                    Gradient(colors: [Theme.cyan.opacity(0.18), Theme.cyan.opacity(0.02)]),
+                    Gradient(stops: [
+                        .init(color: Theme.cyan.opacity(0.36), location: 0.0),
+                        .init(color: Theme.cyan.opacity(0.12), location: 0.55),
+                        .init(color: Theme.cyan.opacity(0.01), location: 1.0)
+                    ]),
                     startPoint: CGPoint(x: 0, y: 0),
                     endPoint: CGPoint(x: 0, y: sz.height)
                 )
             )
+            ctx.stroke(
+                linePath,
+                with: .color(Theme.cyan.opacity(0.78)),
+                style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round)
+            )
+        }
+        .onChange(of: spectrumDb) { _, next in
+            if peakHoldDb.count != next.count {
+                peakHoldDb = next
+                return
+            }
+            var updated = peakHoldDb
+            for i in 0..<next.count {
+                let v = next[i]
+                if v >= updated[i] {
+                    updated[i] = v
+                } else {
+                    updated[i] = max(v, updated[i] - 0.45)
+                }
+            }
+            peakHoldDb = updated
         }
         .allowsHitTesting(false)
     }
@@ -188,6 +251,7 @@ public struct SpectrumEQView: View {
                         .frame(width: 28, height: 28)
                         .contentShape(Circle())
                         .position(x: x, y: y)
+                        .help("\(band.name) — Drag to adjust frequency & gain · Click for Q & filter type · Double-click to reset to 0 dB")
                         .gesture(
                             DragGesture(minimumDistance: 0)
                                 .onChanged { val in

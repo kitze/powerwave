@@ -6,7 +6,7 @@ private struct RecordElapsedLabel: View {
 
     var body: some View {
         Text(String(format: "%.1f / %.0fs", telemetry.recordElapsedSeconds, duration))
-            .font(Theme.mono11)
+            .font(Theme.mono10)
             .foregroundColor(Theme.coral)
             .monospacedDigit()
     }
@@ -26,9 +26,9 @@ private struct AuditionLiveMeterLabel: View {
     }
 }
 
-/// Dedicated full-height Voice Lab workspace:
-/// Live recording waveform, scrubbable Raw / Processed / Audition lanes,
-/// live preset re-auditioning on saved `raw.wav`, and clean 76pt take cards.
+/// Master-Detail Voice Lab workspace (mixer strips stay visible on the far left!):
+/// - Left sidebar (224 pt): Record controls + scrollable saved Recordings list
+/// - Right detail pane: Selected take waveforms, non-clipping live preset audition card, knobs & metrics
 public struct VoiceLabHistoryView: View {
     @ObservedObject var state: AppState
     let channel: ChannelModel
@@ -64,46 +64,16 @@ public struct VoiceLabHistoryView: View {
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            transportBar
+        HStack(spacing: 0) {
+            recordingsSidebar
+                .frame(width: 204)
+                .background(Theme.deckBg.opacity(0.75))
+                .overlay(Rectangle().fill(Theme.hairline).frame(width: 0.75), alignment: .trailing)
 
-            if let msg = state.voiceLabStatusMessage {
-                Text(msg)
-                    .font(Theme.mono10)
-                    .foregroundColor(Theme.amber)
-            }
-
-            if state.isVoiceLabRecording {
-                LiveRecordingWaveformView(telemetry: state.voiceLabTelemetry)
-            } else if let take = selectedTake {
-                waveformSection(take)
-                auditionControlsStrip(take)
-                metricsStrip(take)
-                if let b = compareTake {
-                    comparePanel(takeA: take, takeB: b)
-                }
-            } else {
-                emptyState
-            }
-
-            if !state.voiceLabTakes.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("Takes")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundColor(Theme.text1)
-                        Text("\(state.voiceLabTakes.count)")
-                            .font(Theme.mono10)
-                            .foregroundColor(Theme.text2)
-                        Spacer()
-                    }
-                    historyList
-                }
-            }
+            detailPane
+                .frame(minWidth: 400, maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                .background(Theme.windowBg)
         }
-        .padding(20)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .background(Theme.windowBg)
         .popover(item: $renameTarget, arrowEdge: .trailing) { take in
             VStack(alignment: .leading, spacing: 10) {
                 Text("Edit Take Details")
@@ -130,46 +100,263 @@ public struct VoiceLabHistoryView: View {
         }
     }
 
-    // MARK: - 44pt Liquid Glass Transport Bar
+    // MARK: - Secondary Left Sidebar: Record + Takes List
 
-    private var transportBar: some View {
-        HStack(spacing: 10) {
-            Button(action: { state.toggleVoiceLabRecord() }) {
+    private var recordingsSidebar: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(spacing: 8) {
                 HStack(spacing: 6) {
-                    Circle()
-                        .fill(state.isVoiceLabRecording ? Theme.coral : Theme.coral.opacity(0.9))
-                        .frame(width: 8, height: 8)
-                    Text(state.isVoiceLabRecording ? "Stop" : "Record")
-                        .font(.system(size: 12, weight: .semibold))
-                }
-                .foregroundColor(state.isVoiceLabRecording ? Theme.windowBg : Theme.text0)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 5)
-                .background(
-                    state.isVoiceLabRecording ? Theme.coral : Theme.controlSurface,
-                    in: Capsule()
-                )
-            }
-            .buttonStyle(.plain)
+                    Button(action: { state.toggleVoiceLabRecord() }) {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(state.isVoiceLabRecording ? Theme.windowBg : Theme.coral)
+                                .frame(width: 8, height: 8)
+                            Text(state.isVoiceLabRecording ? "Stop" : "Record")
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                        .foregroundColor(state.isVoiceLabRecording ? Theme.windowBg : Theme.text0)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .background(
+                            state.isVoiceLabRecording ? Theme.coral : Theme.controlSurface,
+                            in: Capsule()
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .help(state.isVoiceLabRecording
+                        ? "Stop recording and save raw.wav, processed.wav & snapshot.json"
+                        : "Record a synchronized Raw + Processed voice test take")
 
-            if state.isVoiceLabRecording {
-                RecordElapsedLabel(telemetry: state.voiceLabTelemetry, duration: state.voiceLabDurationSeconds)
+                    Button {
+                        state.openRecordingsFolder()
+                    } label: {
+                        Image(systemName: "folder")
+                            .font(.system(size: 12))
+                            .foregroundColor(Theme.text1)
+                            .frame(width: 28, height: 28)
+                            .background(Theme.controlSurface.opacity(0.75), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Open Voice Lab recordings folder in Finder")
+                }
+
+                if state.isVoiceLabRecording {
+                    HStack {
+                        RecordElapsedLabel(telemetry: state.voiceLabTelemetry, duration: state.voiceLabDurationSeconds)
+                        Spacer()
+                        Text("REC")
+                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                            .foregroundColor(Theme.coral)
+                    }
+                    .padding(.horizontal, 4)
+                } else {
+                    Picker("", selection: $state.voiceLabDurationSeconds) {
+                        Text("5s").tag(5.0)
+                        Text("10s").tag(10.0)
+                        Text("15s").tag(15.0)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .controlSize(.small)
+                    .help("Maximum length for the next recorded test take")
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 14)
+
+            HStack {
+                Text("Recordings")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(Theme.text1)
+                Spacer()
+                Text("\(state.voiceLabTakes.count)")
+                    .font(Theme.mono10)
+                    .foregroundColor(Theme.text2)
+            }
+            .padding(.horizontal, 14)
+
+            Divider().overlay(Theme.hairline)
+
+            if state.voiceLabTakes.isEmpty {
+                VStack(spacing: 6) {
+                    Image(systemName: "waveform")
+                        .font(.system(size: 20))
+                        .foregroundColor(Theme.text2)
+                    Text("No takes yet")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(Theme.text2)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                Picker("", selection: $state.voiceLabDurationSeconds) {
-                    Text("5s").tag(5.0)
-                    Text("10s").tag(10.0)
-                    Text("15s").tag(15.0)
+                ScrollView {
+                    LazyVStack(spacing: 6) {
+                        ForEach(state.voiceLabTakes) { take in
+                            takeSidebarRow(take)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
                 }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .frame(width: 118)
-                .controlSize(.small)
+            }
+        }
+    }
+
+    private func takeSidebarRow(_ take: VoiceLabTake) -> some View {
+        let isSelected = (selectedTake?.id == take.id)
+        let isCompare = (state.compareTakeID == take.id)
+        let s = take.snapshot
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+
+        return HStack(spacing: 0) {
+            RoundedRectangle(cornerRadius: 2)
+                .fill(isSelected ? Theme.cyan : (isCompare ? Theme.violet : Color.clear))
+                .frame(width: 3)
+                .padding(.vertical, 8)
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 4) {
+                    Text(s.label)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(isSelected ? Theme.text0 : Theme.text1)
+                        .lineLimit(1)
+                    Spacer(minLength: 2)
+                    if isCompare {
+                        Text("B")
+                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                            .foregroundColor(Theme.windowBg)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(Theme.violet, in: Capsule())
+                    }
+                    Menu {
+                        Button(isCompare ? "Clear Compare B" : "Compare as Take B") {
+                            state.toggleCompareTake(take)
+                        }
+                        .disabled(isSelected)
+                        Button("Rename / Notes…") {
+                            editingLabel = s.label
+                            editingNotes = s.notes
+                            renameTarget = take
+                        }
+                        Button("Restore DSP to Live Mic") {
+                            state.restoreDSPFromTake(take, toChannelID: channel.id)
+                        }
+                        Divider()
+                        Button("Reveal in Finder") { state.revealTakeInFinder(take) }
+                        Button(copiedTakeID == take.id ? "Copied Path" : "Copy Folder Path") {
+                            state.copyTakePath(take)
+                            copiedTakeID = take.id
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                                if copiedTakeID == take.id { copiedTakeID = nil }
+                            }
+                        }
+                        Divider()
+                        Button("Delete", role: .destructive) { state.deleteVoiceLabTake(id: take.id) }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(Theme.text2)
+                            .frame(width: 18, height: 18)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .help("Take actions — compare, rename, restore DSP, reveal in Finder, copy path, or delete")
+                }
+
+                HStack(spacing: 5) {
+                    Text(Self.rowDateFormatter.string(from: s.createdAt))
+                    Text("·")
+                    Text(String(format: "%.1fs", s.durationSeconds))
+                }
+                .font(.system(size: 9.5, design: .monospaced))
+                .foregroundColor(Theme.text2)
+
+                HStack(spacing: 5) {
+                    Text(s.dsp.activePresetName.replacingOccurrences(of: "SM7B ", with: ""))
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundColor(Theme.cyan)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Theme.cyan.opacity(0.14), in: Capsule())
+                        .lineLimit(1)
+                    Spacer(minLength: 2)
+                    Text(String(format: "%.1f LUFS", s.metrics.processed.integratedLufs))
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .foregroundColor(Theme.text2)
+                        .monospacedDigit()
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 7)
+        }
+        .background(isSelected ? Theme.raisedSurface : Theme.deckBg.opacity(0.45), in: shape)
+        .overlay(
+            shape.strokeBorder(
+                isSelected ? Theme.cyan.opacity(0.55) : (isCompare ? Theme.violet.opacity(0.45) : Theme.hairline),
+                lineWidth: isSelected ? 1.1 : 0.6
+            )
+        )
+        .contentShape(shape)
+        .onTapGesture {
+            state.selectVoiceLabTake(take)
+        }
+        .help("Click to inspect & audition '\(s.label)'")
+    }
+
+    // MARK: - Right Detail Pane
+
+    private var detailPane: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                if state.isVoiceLabRecording {
+                    LiveRecordingWaveformView(telemetry: state.voiceLabTelemetry)
+                } else if let take = selectedTake {
+                    detailHeaderAndTransport(take)
+
+                    if let msg = state.voiceLabStatusMessage {
+                        Text(msg)
+                            .font(Theme.mono10)
+                            .foregroundColor(Theme.amber)
+                    }
+
+                    waveformSection(take)
+                    auditionControlsCard(take)
+                    metricsStrip(take)
+
+                    if let b = compareTake {
+                        comparePanel(takeA: take, takeB: b)
+                    }
+                } else {
+                    emptyState
+                }
+            }
+            .padding(16)
+        }
+    }
+
+    private func detailHeaderAndTransport(_ take: VoiceLabTake) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text(take.snapshot.label)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundColor(Theme.text0)
+                    .lineLimit(1)
+                Text(take.snapshot.dsp.activePresetName.replacingOccurrences(of: "SM7B ", with: ""))
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundColor(Theme.cyan)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Theme.cyan.opacity(0.14), in: Capsule())
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text(Self.rowDateFormatter.string(from: take.snapshot.createdAt))
+                    .font(Theme.mono10)
+                    .foregroundColor(Theme.text2)
+                    .lineLimit(1)
             }
 
-            Divider().frame(height: 18).overlay(Theme.hairline)
-
-            if selectedTake != nil && !state.isVoiceLabRecording {
-                // Source switcher: Raw | Processed | Audition
+            HStack(spacing: 8) {
                 Picker("", selection: Binding(
                     get: {
                         switch activeSourceSlot {
@@ -192,8 +379,9 @@ public struct VoiceLabHistoryView: View {
                 }
                 .labelsHidden()
                 .pickerStyle(.segmented)
-                .frame(width: 224)
+                .frame(maxWidth: 230)
                 .controlSize(.small)
+                .help("Switch live between original Raw input, saved Processed take, or live Audition preset")
 
                 Button {
                     state.playOrSwitchVoiceLab(slot: activeSourceSlot)
@@ -209,6 +397,7 @@ public struct VoiceLabHistoryView: View {
                 }
                 .buttonStyle(.plain)
                 .keyboardShortcut(.space, modifiers: [])
+                .help("Play or stop the selected take on your headphones (Space)")
 
                 Button {
                     state.setVoiceLabLoop(!state.voiceLabLoopEnabled)
@@ -224,24 +413,13 @@ public struct VoiceLabHistoryView: View {
                 }
                 .buttonStyle(.plain)
                 .keyboardShortcut("l", modifiers: [])
-                .help("Toggle Loop (L)")
-            }
+                .help("Toggle seamless looping playback (L)")
 
-            Spacer()
-
-            Button {
-                state.openRecordingsFolder()
-            } label: {
-                Image(systemName: "folder")
-                    .font(.system(size: 12))
-                    .foregroundColor(Theme.text1)
-                    .frame(width: 28, height: 26)
+                Spacer(minLength: 0)
             }
-            .buttonStyle(.plain)
-            .help(state.voiceLabStore.directory.path)
         }
         .padding(.horizontal, 12)
-        .frame(height: 44)
+        .padding(.vertical, 9)
         .voxGlass(radius: 12)
     }
 
@@ -287,45 +465,31 @@ public struct VoiceLabHistoryView: View {
         }
     }
 
-    // MARK: - Live Preset Re-Audition Controls (116pt)
+    // MARK: - Non-Clipping Live Preset Audition Card
 
-    private func auditionControlsStrip(_ take: VoiceLabTake) -> some View {
+    private func auditionControlsCard(_ take: VoiceLabTake) -> some View {
         let dsp = state.voiceLabAuditionDSP
         let eq0 = dsp.eqBands.indices.contains(0)
         let eq2 = dsp.eqBands.indices.contains(2)
         let eq3 = dsp.eqBands.indices.contains(3)
 
-        return VStack(spacing: 8) {
-            // Preset Pill Bar + Apply to Live Mic
-            HStack(spacing: 6) {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(state.allPresets()) { preset in
-                            let selected = state.voiceLabAuditionPresetName == preset.name
-                            Button {
-                                state.selectAuditionPreset(preset)
-                                if state.voiceLabPlaybackSlot != .takeAAudition {
-                                    state.switchVoiceLabSlotLive(.takeAAudition)
-                                }
-                            } label: {
-                                Text(preset.name.replacingOccurrences(of: "SM7B ", with: ""))
-                                    .font(.system(size: 11, weight: selected ? .semibold : .medium))
-                                    .foregroundColor(selected ? Theme.windowBg : Theme.text0)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 4)
-                                    .background(selected ? Theme.cyan : Theme.controlSurface, in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
+        return VStack(alignment: .leading, spacing: 10) {
+            // Row 1: Title + Undo + Apply to Live Mic (separate from pills so zero clipping ever!)
+            HStack(spacing: 8) {
+                HStack(spacing: 6) {
+                    ProAudioGlyph(kind: .eq, color: Theme.cyan, size: 13)
+                    Text("Live Preset Audition")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(Theme.text0)
                 }
-
+                Spacer()
                 if state.canUndoLiveMicApply {
                     Button("Undo") {
                         state.undoApplyAuditionToLiveMic()
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .help("Revert the last Apply to Live Mic change")
                 }
 
                 Button {
@@ -334,16 +498,50 @@ public struct VoiceLabHistoryView: View {
                     Text("Apply to Live Mic")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundColor(Theme.windowBg)
-                        .padding(.horizontal, 11)
+                        .padding(.horizontal, 12)
                         .padding(.vertical, 5)
                         .background(Theme.cyan, in: Capsule())
                 }
                 .buttonStyle(.plain)
-                .padding(.leading, 4)
+                .help("Copy these audition DSP & Voice Isolation settings directly to your live mic (keeps faders & monitor tap mode)")
             }
 
-            // 5 Compact Audition Knobs + ANE Toggle + Live Audition Meters
-            HStack(spacing: 12) {
+            // Row 2: Full-width scrollable preset pill strip with subtle edge fade
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(state.allPresets()) { preset in
+                        let selected = state.voiceLabAuditionPresetName == preset.name
+                        Button {
+                            state.selectAuditionPreset(preset)
+                            if state.voiceLabPlaybackSlot != .takeAAudition {
+                                state.switchVoiceLabSlotLive(.takeAAudition)
+                            }
+                        } label: {
+                            Text(preset.name.replacingOccurrences(of: "SM7B ", with: ""))
+                                .font(.system(size: 11, weight: selected ? .semibold : .medium))
+                                .foregroundColor(selected ? Theme.windowBg : Theme.text0)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4.5)
+                                .background(selected ? Theme.cyan : Theme.controlSurface, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .help("Re-process this take's raw.wav live through '\(preset.name)'")
+                    }
+                }
+                .padding(.trailing, 18)
+            }
+            .overlay(alignment: .trailing) {
+                LinearGradient(
+                    colors: [Theme.raisedSurface.opacity(0), Theme.raisedSurface],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+                .frame(width: 20)
+                .allowsHitTesting(false)
+            }
+
+            // Row 3: 5 Compact Audition Knobs + ANE Toggle + Live Audition Meters
+            HStack(spacing: 0) {
                 StudioKnob(
                     label: "Gain",
                     value: Binding(
@@ -359,9 +557,12 @@ public struct VoiceLabHistoryView: View {
                     unit: " dB",
                     decimals: 1,
                     accent: Theme.cyan,
-                    size: 36,
+                    size: 38,
                     bipolar: true
                 )
+                .frame(maxWidth: .infinity)
+                .help("Preview input preamp trim on this take")
+
                 StudioKnob(
                     label: "Warmth",
                     value: Binding(
@@ -377,9 +578,12 @@ public struct VoiceLabHistoryView: View {
                     unit: " dB",
                     decimals: 1,
                     accent: Theme.cyan,
-                    size: 36,
+                    size: 38,
                     bipolar: true
                 )
+                .frame(maxWidth: .infinity)
+                .help("Preview low-shelf chest warmth on this take")
+
                 StudioKnob(
                     label: "Presence",
                     value: Binding(
@@ -395,9 +599,12 @@ public struct VoiceLabHistoryView: View {
                     unit: " dB",
                     decimals: 1,
                     accent: Theme.emerald,
-                    size: 36,
+                    size: 38,
                     bipolar: true
                 )
+                .frame(maxWidth: .infinity)
+                .help("Preview vocal clarity around 3.6 kHz on this take")
+
                 StudioKnob(
                     label: "Air",
                     value: Binding(
@@ -413,9 +620,12 @@ public struct VoiceLabHistoryView: View {
                     unit: " dB",
                     decimals: 1,
                     accent: Theme.violet,
-                    size: 36,
+                    size: 38,
                     bipolar: true
                 )
+                .frame(maxWidth: .infinity)
+                .help("Preview high-shelf sheen above 9.5 kHz on this take")
+
                 StudioKnob(
                     label: "Comp",
                     value: Binding(
@@ -432,11 +642,13 @@ public struct VoiceLabHistoryView: View {
                     unit: " dB",
                     decimals: 0,
                     accent: Theme.amber,
-                    size: 36,
+                    size: 38,
                     invertedDisplay: true
                 )
+                .frame(maxWidth: .infinity)
+                .help("Preview broadcast compression threshold on this take")
 
-                Divider().frame(height: 44).overlay(Theme.hairline)
+                Divider().frame(height: 44).overlay(Theme.hairline).padding(.horizontal, 8)
 
                 VStack(alignment: .leading, spacing: 4) {
                     Toggle("ANE", isOn: Binding(
@@ -446,6 +658,7 @@ public struct VoiceLabHistoryView: View {
                     .toggleStyle(.switch)
                     .controlSize(.mini)
                     .font(.system(size: 11, weight: .medium))
+                    .help("Run Apple Neural Engine Voice Isolation offline pass on this take")
 
                     if state.voiceLabAuditionANEUnavailable {
                         Text("ANE N/A")
@@ -455,7 +668,7 @@ public struct VoiceLabHistoryView: View {
                         AuditionLiveMeterLabel(telemetry: state.voiceLabTelemetry)
                     }
                 }
-                Spacer(minLength: 0)
+                .frame(width: 82, alignment: .leading)
             }
         }
         .padding(.horizontal, 12)
@@ -464,7 +677,7 @@ public struct VoiceLabHistoryView: View {
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 0.75))
     }
 
-    // MARK: - 40pt Metrics Strip
+    // MARK: - Metrics Strip
 
     private func metricsStrip(_ take: VoiceLabTake) -> some View {
         let raw = take.snapshot.metrics.raw
@@ -472,33 +685,37 @@ public struct VoiceLabHistoryView: View {
         let activeMetrics = (isAudition ? state.voiceLabAuditionMetrics : nil) ?? take.snapshot.metrics.processed
         let accent = isAudition ? Theme.cyan : Theme.emerald
 
-        return VStack(spacing: 3) {
+        return VStack(spacing: 4) {
             metricRow("Raw", m: raw, color: Theme.silver)
             metricRow(isAudition ? "Audition" : "Processed", m: activeMetrics, color: accent)
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 6)
+        .padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Theme.raisedSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 0.75))
+        .help("Acoustic loudness, true peak, signal-to-noise ratio, and sub-70 Hz rumble measurements")
     }
 
     private func metricRow(_ label: String, m: VoiceLabChannelMetrics, color: Color) -> some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             Text(label)
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundColor(color)
-                .frame(width: 60, alignment: .leading)
-            Text(String(format: "LUFS %.1f", m.integratedLufs))
-            Text(String(format: "TP %.1f dBTP", m.truePeakDbTP))
-            Text(String(format: "Pk %.1f dBFS", m.peakDb))
-            Text(String(format: "SNR %.0f dB", m.snrDb))
-            Text(String(format: "<70Hz %.1f%%", m.sub70HzPct))
+                .frame(width: 56, alignment: .leading)
+            ScrollView(.horizontal, showsIndicators: false) {
+                Text(String(
+                    format: "LUFS %.1f  ·  TP %.1f  ·  Pk %.1f  ·  SNR %.0fdB  ·  <70Hz %.1f%%",
+                    m.integratedLufs, m.truePeakDbTP, m.peakDb, m.snrDb, m.sub70HzPct
+                ))
+                .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                .foregroundColor(Theme.text1)
+                .monospacedDigit()
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+            }
             Spacer(minLength: 0)
         }
-        .font(Theme.mono10)
-        .foregroundColor(Theme.text1)
-        .monospacedDigit()
     }
 
     // MARK: - Compare Panel
@@ -551,158 +768,22 @@ public struct VoiceLabHistoryView: View {
             .buttonStyle(.plain)
     }
 
-    // MARK: - 76pt Three-Line Take Cards
-
-    private var historyList: some View {
-        ScrollView {
-            LazyVStack(spacing: 6) {
-                ForEach(state.voiceLabTakes) { take in
-                    takeCard(take)
-                }
-            }
-        }
-    }
-
-    private func takeCard(_ take: VoiceLabTake) -> some View {
-        let isSelected = (selectedTake?.id == take.id)
-        let isCompare = (state.compareTakeID == take.id)
-        let s = take.snapshot
-        let dSnr = s.metrics.processed.snrDb - s.metrics.raw.snrDb
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-
-        return HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 5) {
-                // Line 1: Take name, timestamp, duration, preset badge
-                HStack(spacing: 8) {
-                    Text(s.label)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundColor(Theme.text0)
-                        .lineLimit(1)
-                    Text(Self.rowDateFormatter.string(from: s.createdAt))
-                        .font(Theme.mono10)
-                        .foregroundColor(Theme.text2)
-                    Text(String(format: "%.1fs", s.durationSeconds))
-                        .font(Theme.mono10)
-                        .foregroundColor(Theme.text2)
-                    Text(s.dsp.activePresetName)
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundColor(Theme.cyan)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 1.5)
-                        .background(Theme.cyan.opacity(0.14), in: Capsule())
-                        .lineLimit(1)
-                }
-
-                // Line 2: Compact DSP/plugin chips
-                HStack(spacing: 5) {
-                    if s.dsp.settings.hpfEnabled {
-                        snapshotChip("HPF \(Int(s.dsp.settings.hpfFreqHz)) Hz")
-                    }
-                    if s.dsp.settings.compEnabled {
-                        snapshotChip(String(format: "Comp %.1f:1", s.dsp.settings.compRatio))
-                    }
-                    if s.dsp.voiceIsolationEnabled {
-                        snapshotChip("ANE \(Int((s.dsp.voiceIsolationStrength * 100).rounded()))%", color: Theme.violet)
-                    }
-                    if !s.plugins.isEmpty {
-                        snapshotChip("\(s.plugins.count) FX", color: Theme.cyan)
-                    }
-                    if s.dsp.bypassAll {
-                        snapshotChip("Bypassed", color: Theme.amber)
-                    }
-                }
-
-                // Line 3: Acoustic metrics
-                Text(String(
-                    format: "%.1f LUFS  ·  %.1f dBTP  ·  SNR %+.0f dB  ·  <70Hz %.1f%% → %.1f%%",
-                    s.metrics.processed.integratedLufs,
-                    s.metrics.processed.truePeakDbTP,
-                    dSnr,
-                    s.metrics.raw.sub70HzPct,
-                    s.metrics.processed.sub70HzPct
-                ))
-                .font(Theme.mono10)
-                .foregroundColor(Theme.text1)
-                .monospacedDigit()
-                .lineLimit(1)
-            }
-
-            Spacer(minLength: 6)
-
-            Button(isCompare ? "B ✓" : "Compare") {
-                state.toggleCompareTake(take)
-            }
-            .buttonStyle(.bordered)
-            .tint(isCompare ? Theme.violet : nil)
-            .controlSize(.small)
-            .disabled(isSelected)
-
-            Menu {
-                Button("Rename / Notes…") {
-                    editingLabel = s.label
-                    editingNotes = s.notes
-                    renameTarget = take
-                }
-                Button("Restore DSP to Live Mic") {
-                    state.restoreDSPFromTake(take, toChannelID: channel.id)
-                }
-                Divider()
-                Button("Reveal in Finder") { state.revealTakeInFinder(take) }
-                Button(copiedTakeID == take.id ? "Copied Path" : "Copy Folder Path") {
-                    state.copyTakePath(take)
-                    copiedTakeID = take.id
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                        if copiedTakeID == take.id { copiedTakeID = nil }
-                    }
-                }
-                Divider()
-                Button("Delete", role: .destructive) { state.deleteVoiceLabTake(id: take.id) }
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(Theme.text1)
-                    .frame(width: 26, height: 26)
-                    .background(Theme.controlSurface, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-        }
-        .padding(.horizontal, 12)
-        .frame(height: 74)
-        .background(isSelected ? Theme.raisedSurface : Theme.deckBg, in: shape)
-        .overlay(
-            shape.strokeBorder(
-                isSelected ? Theme.cyan.opacity(0.65) : (isCompare ? Theme.violet.opacity(0.55) : Theme.hairline),
-                lineWidth: isSelected ? 1.25 : 0.75
-            )
-        )
-        .contentShape(shape)
-        .onTapGesture {
-            state.selectVoiceLabTake(take)
-        }
-    }
-
-    private func snapshotChip(_ text: String, color: Color = Theme.text1) -> some View {
-        Text(text)
-            .font(.system(size: 10, weight: .medium, design: .monospaced))
-            .foregroundColor(color)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 1.5)
-            .background(Theme.controlSurface.opacity(0.8), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-    }
-
     private var emptyState: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 10) {
             Image(systemName: "waveform")
-                .font(.system(size: 26, weight: .medium))
+                .font(.system(size: 28, weight: .medium))
                 .foregroundColor(Theme.text2)
-            Text("No saved takes")
+            Text("Record a take to start auditioning")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundColor(Theme.text1)
+            Text("Click Record in the left sidebar — raw & processed WAVs stay saved here for instant A/B.")
+                .font(.system(size: 11))
+                .foregroundColor(Theme.text2)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 320)
         }
         .frame(maxWidth: .infinity)
-        .frame(height: 220)
+        .frame(height: 280)
         .background(Theme.recessedTrack, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 0.75))
     }
