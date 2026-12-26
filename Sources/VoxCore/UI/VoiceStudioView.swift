@@ -679,8 +679,9 @@ public struct VoiceStudioView: View {
     }
 
     private var voiceIsolationRow: some View {
-        let breakdown = state.engine.latencyBreakdown(forChannel: channel.id, channelModel: channel)
-        let skippedANE = breakdown.monitorSkippedPlugins.contains { $0.localizedCaseInsensitiveContains("Isolation") }
+        let breakdown = state.engine.latencyBreakdown(forChannel: channel.id, channelModel: channel, bufferFramesOverride: state.bufferFrames)
+        let skippedANE = breakdown.isVoiceIsolationSkippedOnMonitor
+        let isoMs = Int((breakdown.voiceIsolationLatencyMs ?? 76.0).rounded())
 
         return HStack(spacing: 12) {
             ProAudioGlyph(
@@ -734,7 +735,7 @@ public struct VoiceStudioView: View {
             Spacer()
 
             if channel.voiceIsolationEnabled {
-                Text(skippedANE ? "76 ms · Skipped on Monitor" : "76 ms · Active on Monitor")
+                Text(skippedANE ? "\(isoMs) ms · Skipped on Monitor" : "\(isoMs) ms · Active on Monitor")
                     .font(Theme.mono10)
                     .foregroundColor(Theme.text1)
             }
@@ -1111,7 +1112,7 @@ public struct VoiceStudioView: View {
 
     private func stageSummary(_ stage: ChainStage) -> String {
         switch stage {
-        case .isolation: return channel.voiceIsolationEnabled ? "\(Int(channel.voiceIsolationStrength * 100))%" : "Off"
+        case .isolation: return channel.voiceIsolationEnabled ? "\(Int((channel.voiceIsolationStrength * 100).rounded()))%" : "Off"
         case .inputHPF: return String(format: "%+.1f dB · %d Hz", channel.dsp.inputGainDb, Int(channel.dsp.hpfFreqHz))
         case .gate: return "\(Int(channel.dsp.gateThresholdDb)) dB"
         case .eq: return channel.dsp.eqEnabled ? "4 bands" : "Off"

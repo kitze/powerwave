@@ -168,4 +168,24 @@ final class MonitorTapTests: XCTestCase {
         let full1k = try await runMode(.full, inputFreq: 1000)
         XCTAssertEqual(full1k.monFirstNonZero, full1k.mfxFirstNonZero)
     }
+
+    func testVoiceIsolationSkippedOnMonitorBreakdownFlag() {
+        let engine = VoxAudioEngine()
+
+        for mode in [MonitorTapMode.raw, .dspOnly, .lowLatencyPlugins] {
+            let mic = makeMicModel(tapMode: mode, voiceIsolation: true)
+            let b = engine.latencyBreakdown(forChannel: mic.id, channelModel: mic, bufferFramesOverride: 64)
+            XCTAssertTrue(b.isVoiceIsolationSkippedOnMonitor, "Expected ANE skipped on Monitor in \(mode.rawValue) mode")
+            XCTAssertEqual(Int((b.voiceIsolationLatencyMs ?? 0).rounded()), 76)
+        }
+
+        let fullMic = makeMicModel(tapMode: .full, voiceIsolation: true)
+        let fullB = engine.latencyBreakdown(forChannel: fullMic.id, channelModel: fullMic, bufferFramesOverride: 64)
+        XCTAssertFalse(fullB.isVoiceIsolationSkippedOnMonitor, "Expected ANE active on Monitor in full mode")
+
+        let offMic = makeMicModel(tapMode: .dspOnly, voiceIsolation: false)
+        let offB = engine.latencyBreakdown(forChannel: offMic.id, channelModel: offMic, bufferFramesOverride: 64)
+        XCTAssertFalse(offB.isVoiceIsolationSkippedOnMonitor)
+        XCTAssertNil(offB.voiceIsolationLatencyMs)
+    }
 }

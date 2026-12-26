@@ -32,6 +32,19 @@ public struct ChannelLatencyBreakdown: Equatable {
     public let monitorTotalMs: Double
     public let micFXTotalMs: Double
     public let streamTotalMs: Double
+
+    public var isVoiceIsolationSkippedOnMonitor: Bool {
+        if let iso = pluginLatencies.first(where: { $0.slotID == "ane-iso" }) {
+            return !iso.bypassed && !iso.includedInMonitor
+        }
+        return monitorSkippedPlugins.contains {
+            $0.localizedCaseInsensitiveContains("ANE") || $0.localizedCaseInsensitiveContains("Isolation")
+        }
+    }
+
+    public var voiceIsolationLatencyMs: Double? {
+        pluginLatencies.first(where: { $0.slotID == "ane-iso" && !$0.bypassed })?.latencyMs
+    }
 }
 
 /// Per-channel real-time audio runtime state (DSP + Voice Isolation + AU/VST3 Rack + 3 bus ring buffers)
