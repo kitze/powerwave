@@ -340,4 +340,28 @@ final class PersistenceAndConfigTests: XCTestCase {
         state.setBufferFrames(128)
         XCTAssertEqual(state.latencyMs, 6.33, accuracy: 0.02)
     }
+
+    @MainActor
+    func testFrozenMCPToolCountAndTransientCaptureState() throws {
+        XCTAssertEqual(VoxCoreMCPServer.toolCount, 50)
+
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("voxcore-transient-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+
+        let state = AppState(dataDirectoryOverride: tmp, startEngineAndServer: false)
+        state.expandedChainStageID = "compressor"
+        state.studioScrollTarget = "chain"
+        state.addAppPreselectedBundleIDs = ["com.spotify.client", "com.apple.Music"]
+        state.addAppPreselectedGroupName = "Stream Audio"
+        state.addAppExcludedBundleIDs = ["com.example.hidden"]
+        state.saveConfiguration()
+
+        let cfgURL = tmp.appendingPathComponent("config.json")
+        let cfgText = try String(contentsOf: cfgURL, encoding: .utf8)
+        XCTAssertFalse(cfgText.contains("expandedChainStageID"))
+        XCTAssertFalse(cfgText.contains("addAppExcludedBundleIDs"))
+        XCTAssertFalse(cfgText.contains("com.example.hidden"))
+    }
 }

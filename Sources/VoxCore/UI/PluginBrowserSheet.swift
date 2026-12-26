@@ -152,11 +152,37 @@ public struct AddAppTapSheet: View {
                 ui.selectedDeviceUID = first.uid
                 ui.hwName = first.name
             }
-            Task.detached(priority: .userInitiated) {
-                let apps = CoreAudioDevices.runningAppsForTapping()
-                await MainActor.run {
-                    ui.apps = apps
-                }
+            applyPreselection()
+            reloadApps()
+        }
+        .onChange(of: state.addAppPreselectedBundleIDs) { _, _ in
+            applyPreselection()
+        }
+        .onChange(of: state.addAppPreselectedGroupName) { _, _ in
+            applyPreselection()
+        }
+        .onChange(of: state.addAppExcludedBundleIDs) { _, _ in
+            reloadApps()
+        }
+    }
+
+    private func applyPreselection() {
+        if !state.addAppPreselectedBundleIDs.isEmpty {
+            ui.selectedBundleIDs = Set(state.addAppPreselectedBundleIDs)
+        }
+        if !state.addAppPreselectedGroupName.isEmpty {
+            ui.groupName = state.addAppPreselectedGroupName
+        }
+    }
+
+    private func reloadApps() {
+        let excluded = state.addAppExcludedBundleIDs
+        Task.detached(priority: .userInitiated) {
+            let apps = CoreAudioDevices.runningAppsForTapping().filter {
+                !excluded.contains($0.bundleID.lowercased())
+            }
+            await MainActor.run {
+                ui.apps = apps
             }
         }
     }
@@ -176,7 +202,7 @@ public struct AddAppTapSheet: View {
                 Spacer()
                 Button("Refresh") {
                     AppIconCache.shared.resetMissing()
-                    ui.apps = CoreAudioDevices.runningAppsForTapping()
+                    reloadApps()
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.mini)

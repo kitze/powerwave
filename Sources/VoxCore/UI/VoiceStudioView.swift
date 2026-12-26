@@ -55,6 +55,35 @@ private enum ChainStage: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
+    var actionKey: String {
+        switch self {
+        case .isolation: return "isolation"
+        case .inputHPF: return "inputhpf"
+        case .gate: return "gate"
+        case .eq: return "eq"
+        case .deEsser: return "deesser"
+        case .compressor: return "compressor"
+        case .limiter: return "limiter"
+        case .plugins: return "plugins"
+        }
+    }
+
+    static func from(actionKey: String) -> ChainStage? {
+        let key = actionKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch key {
+        case "isolation", "voiceisolation", "voice_isolation": return .isolation
+        case "input", "hpf", "inputhpf", "input_hpf": return .inputHPF
+        case "gate", "noisegate", "noise_gate": return .gate
+        case "eq", "4bandeq", "4-band eq": return .eq
+        case "deesser", "de-esser", "de_esser": return .deEsser
+        case "compressor", "comp": return .compressor
+        case "limiter", "clipguard": return .limiter
+        case "plugins", "plugin", "fx": return .plugins
+        default:
+            return ChainStage.allCases.first { $0.rawValue.lowercased() == key }
+        }
+    }
+
     var glyphKind: DSPGlyphKind {
         switch self {
         case .isolation: return .isolation
@@ -106,80 +135,124 @@ public struct VoiceStudioView: View {
     }
 
     public var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                channelHeaderBar
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    channelHeaderBar
+                        .id("studio-top")
 
-                if let err = state.channelErrors[channel.id] {
-                    errorBanner(err)
-                }
+                    if let err = state.channelErrors[channel.id] {
+                        errorBanner(err)
+                    }
 
-                if channel.kind.isHardware {
-                    micHardwareCard
-                }
+                    if channel.kind.isHardware {
+                        micHardwareCard
+                    }
 
-                VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            HStack(spacing: 6) {
+                                ProAudioGlyph(kind: .eq, color: Theme.text1, size: 13)
+                                Text("Spectrum & EQ")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundColor(Theme.text1)
+                            }
+                            .help("Real-time 2048-pt FFT speaking analyzer with interactive 4-band parametric EQ")
+                            Spacer()
+                            LiveLevelHeader(meters: state.meters, channelID: channel.id)
+                        }
+                        SpectrumEQView(
+                            dsp: $channel.dsp,
+                            meters: state.meters,
+                            channelID: channel.id,
+                            sampleRate: state.sampleRate,
+                            height: channel.kind.isHardware ? 186 : 216,
+                            onCommit: { state.channelDidMutate(channel, liveDrag: true) }
+                        )
+                    }
+
+                    smartControlsPanel
+
+                    if channel.kind.isHardware {
+                        voiceIsolationRow
+                    }
+
+                    Divider()
+                        .overlay(Theme.hairline)
+                        .padding(.top, 4)
+
                     HStack {
-                        HStack(spacing: 6) {
-                            ProAudioGlyph(kind: .eq, color: Theme.text1, size: 13)
-                            Text("Spectrum & EQ")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundColor(Theme.text1)
-                        }
-                        .help("Real-time 2048-pt FFT speaking analyzer with interactive 4-band parametric EQ")
+                        Text("Signal Chain")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(Theme.text1)
+                        Text("8 Stages · Pre-Fader Order")
+                            .font(Theme.mono10)
+                            .foregroundColor(Theme.text2)
                         Spacer()
-                        LiveLevelHeader(meters: state.meters, channelID: channel.id)
-                    }
-                    SpectrumEQView(
-                        dsp: $channel.dsp,
-                        meters: state.meters,
-                        channelID: channel.id,
-                        sampleRate: state.sampleRate,
-                        height: channel.kind.isHardware ? 186 : 216,
-                        onCommit: { state.channelDidMutate(channel, liveDrag: true) }
-                    )
-                }
-
-                smartControlsPanel
-
-                if channel.kind.isHardware {
-                    voiceIsolationRow
-                }
-
-                Divider()
-                    .overlay(Theme.hairline)
-                    .padding(.top, 4)
-
-                HStack {
-                    Text("Signal Chain")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(Theme.text1)
-                    Text("8 Stages · Pre-Fader Order")
-                        .font(Theme.mono10)
-                        .foregroundColor(Theme.text2)
-                    Spacer()
-                    if expandedStage != nil {
-                        Button("Collapse") {
-                            withAnimation(.easeInOut(duration: 0.16)) { expandedStage = nil }
+                        if expandedStage != nil {
+                            Button("Collapse") {
+                                withAnimation(.easeInOut(duration: 0.16)) {
+                                    expandedStage = nil
+                                    state.expandedChainStageID = nil
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .font(Theme.mono10)
+                            .foregroundColor(Theme.text2)
+                            .help("Collapse expanded DSP stage details")
                         }
-                        .buttonStyle(.plain)
-                        .font(Theme.mono10)
-                        .foregroundColor(Theme.text2)
-                        .help("Collapse expanded DSP stage details")
                     }
-                }
-                .padding(.top, 2)
+                    .padding(.top, 2)
+                    .id("studio-chain")
 
-                VStack(spacing: 7) {
-                    ForEach(ChainStage.allCases) { stage in
-                        chainStageCard(stage)
+                    VStack(spacing: 7) {
+                        ForEach(ChainStage.allCases) { stage in
+                            chainStageCard(stage)
+                                .id("stage-\(stage.actionKey)")
+                        }
                     }
                 }
+                .padding(18)
             }
-            .padding(18)
+            .onAppear {
+                applyExternalStudioState(proxy: proxy)
+            }
+            .onChange(of: state.expandedChainStageID) { _, _ in
+                applyExternalStudioState(proxy: proxy)
+            }
+            .onChange(of: state.studioScrollRequestID) { _, _ in
+                applyExternalStudioState(proxy: proxy)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(Theme.windowBg)
+    }
+
+    private func applyExternalStudioState(proxy: ScrollViewProxy) {
+        let desiredStage = state.expandedChainStageID.flatMap { ChainStage.from(actionKey: $0) }
+        if expandedStage != desiredStage {
+            expandedStage = desiredStage
+        }
+        guard let rawTarget = state.studioScrollTarget?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawTarget.isEmpty else { return }
+        let key = rawTarget.lowercased()
+        let anchorID: String
+        let anchor: UnitPoint
+        if key == "top" || key == "studio-top" {
+            anchorID = "studio-top"
+            anchor = .top
+        } else if key == "chain" || key == "studio-chain" {
+            anchorID = "studio-chain"
+            anchor = .top
+        } else if let stage = ChainStage.from(actionKey: key) {
+            anchorID = "stage-\(stage.actionKey)"
+            anchor = .center
+        } else {
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            proxy.scrollTo(anchorID, anchor: anchor)
+        }
     }
 
     private var micHardwareCard: some View {
@@ -721,7 +794,9 @@ public struct VoiceStudioView: View {
             .help(stage.helperTooltip)
             .onTapGesture {
                 withAnimation(.easeInOut(duration: 0.16)) {
-                    expandedStage = isExpanded ? nil : stage
+                    let next: ChainStage? = isExpanded ? nil : stage
+                    expandedStage = next
+                    state.expandedChainStageID = next?.actionKey
                 }
             }
 

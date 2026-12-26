@@ -85,6 +85,13 @@ public final class AppState: ObservableObject {
     @Published public var showMicPicker: Bool = false
     @Published public var showOnboarding: Bool = false
     @Published public var onboardingStep: Int = 1
+    // Transient programmatic UI capture state (never persisted)
+    @Published public var expandedChainStageID: String? = nil
+    @Published public var studioScrollTarget: String? = nil
+    @Published public var studioScrollRequestID: Int = 0
+    @Published public var addAppPreselectedBundleIDs: [String] = []
+    @Published public var addAppPreselectedGroupName: String = ""
+    @Published public var addAppExcludedBundleIDs: Set<String> = []
 
     // Voice Lab state & persistent history
     @Published public var isVoiceLabRecording: Bool = false
@@ -1261,12 +1268,18 @@ public final class AppState: ObservableObject {
         NSWorkspace.shared.open(voiceLabStore.directory)
     }
 
-    public func captureWindowSnapshot(name: String, captureSheet: Bool = false) -> URL? {
+    public func captureWindowSnapshot(name: String, captureSheet: Bool = false, width: CGFloat? = nil, height: CGFloat? = nil) -> URL? {
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
         let safeName = name.unicodeScalars.filter { allowed.contains($0) }.map(String.init).joined()
         guard !safeName.isEmpty else { return nil }
         guard let win = NSApp.windows.first(where: { $0.frame.width > 500 && $0.frame.height > 400 }) else {
             return nil
+        }
+        if !captureSheet, let w = width, let h = height, w > 0, h > 0 {
+            let newFrame = NSRect(origin: win.frame.origin, size: NSSize(width: w, height: h))
+            if abs(win.frame.width - w) > 0.5 || abs(win.frame.height - h) > 0.5 {
+                win.setFrame(newFrame, display: true)
+            }
         }
         let hostWin: NSWindow = (captureSheet ? win.attachedSheet : nil) ?? win
         guard let targetView = hostWin.contentView?.superview ?? hostWin.contentView else {
@@ -1779,8 +1792,39 @@ public final class AppState: ObservableObject {
             selectedChannelID = channels[idx].id
             return ["ok": true, "channelId": selectedChannelID]
 
+        case "set_studio_view":
+            if payload.keys.contains("expandedStage") {
+                if let stage = payload["expandedStage"] as? String {
+                    let trimmed = stage.trimmingCharacters(in: .whitespacesAndNewlines)
+                    expandedChainStageID = (trimmed.isEmpty || trimmed.lowercased() == "none") ? nil : trimmed
+                } else {
+                    expandedChainStageID = nil
+                }
+            }
+            if let scrollTo = payload["scrollTo"] as? String {
+                let trimmed = scrollTo.trimmingCharacters(in: .whitespacesAndNewlines)
+                studioScrollTarget = trimmed.isEmpty ? nil : trimmed
+                studioScrollRequestID += 1
+            }
+            return ["ok": true, "expandedStage": expandedChainStageID as Any, "scrollTo": studioScrollTarget as Any]
+
         case "set_sheet":
             let sheet = ((payload["sheet"] as? String) ?? "none").lowercased()
+            if sheet == "none" {
+                addAppPreselectedBundleIDs = []
+                addAppPreselectedGroupName = ""
+                addAppExcludedBundleIDs = []
+            } else {
+                if let ids = payload["bundleIds"] as? [String] {
+                    addAppPreselectedBundleIDs = ids
+                }
+                if let grp = payload["groupName"] as? String {
+                    addAppPreselectedGroupName = grp
+                }
+                if let excl = payload["excludeBundleIds"] as? [String] {
+                    addAppExcludedBundleIDs = Set(excl.map { $0.lowercased() })
+                }
+            }
             if let step = payload["step"] as? Int {
                 onboardingStep = max(1, min(3, step))
             }
@@ -1796,13 +1840,30 @@ public final class AppState: ObservableObject {
                 onboardingStep = max(1, min(3, step))
             }
             if let sheet = (payload["sheet"] as? String)?.lowercased() {
+                if sheet == "none" {
+                    addAppPreselectedBundleIDs = []
+                    addAppPreselectedGroupName = ""
+                    addAppExcludedBundleIDs = []
+                } else {
+                    if let ids = payload["bundleIds"] as? [String] {
+                        addAppPreselectedBundleIDs = ids
+                    }
+                    if let grp = payload["groupName"] as? String {
+                        addAppPreselectedGroupName = grp
+                    }
+                    if let excl = payload["excludeBundleIds"] as? [String] {
+                        addAppExcludedBundleIDs = Set(excl.map { $0.lowercased() })
+                    }
+                }
                 showSettings = (sheet == "settings")
                 showMicPicker = (sheet == "micpicker" || sheet == "mics")
                 showAddApp = (sheet == "addapp" || sheet == "apps")
                 showOnboarding = (sheet == "onboarding" || sheet == "setup")
             }
             let wantSheet = ((payload["target"] as? String)?.lowercased() == "sheet")
-            guard let url = captureWindowSnapshot(name: name, captureSheet: wantSheet) else {
+            let capWidth = (payload["width"] as? Double).map { CGFloat($0) }
+            let capHeight = (payload["height"] as? Double).map { CGFloat($0) }
+            guard let url = captureWindowSnapshot(name: name, captureSheet: wantSheet, width: capWidth, height: capHeight) else {
                 return ["ok": false, "error": "Could not capture main window snapshot"]
             }
             return ["ok": true, "path": url.path]
