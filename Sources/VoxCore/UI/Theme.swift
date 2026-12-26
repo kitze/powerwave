@@ -19,14 +19,21 @@ public enum Theme {
     public static let text0     = Color(hex: 0xF5F5F7)
     public static let text1     = Color(hex: 0xA5A7AF)
     public static let text2     = Color(hex: 0x737680)
+    public static let metadata  = Color(hex: 0xBFC2CA)
 
-    // Semantic Bus & Status Accents
-    public static let cyan      = Color(hex: 0x64D2FF) // Monitor / Audition
-    public static let violet    = Color(hex: 0xBF9BFF) // Stream / ANE
-    public static let emerald   = Color(hex: 0x55D98A) // Signal / MicFX / Saved Processed
-    public static let amber     = Color(hex: 0xFFB84D) // Warning / Comp
-    public static let coral     = Color(hex: 0xFF6268) // Mute / Clip / Record
-    public static let silver    = Color(hex: 0xA5A7AF) // Raw Waveform
+    // Astra 6.3 High Unified Palette: Graphite. One ice-blue accent. Real signal colors.
+    public static let accent    = Color(hex: 0x78B6FF) // Selection, interaction, primary actions
+    public static let signal    = Color(hex: 0x55D98A) // Actual audio activity
+    public static let warning   = Color(hex: 0xFFB84D) // Actionable warnings
+    public static let danger    = Color(hex: 0xFF6268) // Clip, mute, recording, failure
+
+    // Semantic aliases mapped strictly into the restrained palette (violet retired)
+    public static let cyan      = accent
+    public static let violet    = metadata
+    public static let emerald   = signal
+    public static let amber     = warning
+    public static let coral     = danger
+    public static let silver    = text1
 
     public static let mono10 = Font.system(size: 10, weight: .medium, design: .monospaced)
     public static let mono11 = Font.system(size: 11, weight: .medium, design: .monospaced)
@@ -106,6 +113,73 @@ public struct VoxGlassGroup<Content: View>: View {
         } else {
             content()
         }
+    }
+}
+
+// MARK: - Shared Neutral Metadata & Button Primitives
+
+public struct VoxMetadataPill: View {
+    let text: String
+    var fontSize: CGFloat = 8.5
+
+    public init(_ text: String, fontSize: CGFloat = 8.5) {
+        self.text = text
+        self.fontSize = fontSize
+    }
+
+    public var body: some View {
+        Text(text)
+            .font(.system(size: fontSize, weight: .semibold, design: .monospaced))
+            .foregroundColor(Theme.metadata)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(Color.white.opacity(0.06), in: Capsule())
+    }
+}
+
+public struct VoxPrimaryButtonLabel: View {
+    let title: String
+    var isCapsule: Bool = false
+
+    public init(_ title: String, isCapsule: Bool = false) {
+        self.title = title
+        self.isCapsule = isCapsule
+    }
+
+    public var body: some View {
+        Text(title)
+            .font(.system(size: 11.5, weight: .semibold))
+            .foregroundColor(Theme.windowBg)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 5.5)
+            .background {
+                if isCapsule {
+                    Capsule().fill(Theme.accent)
+                } else {
+                    RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Theme.accent)
+                }
+            }
+    }
+}
+
+public struct VoxSecondaryButtonLabel: View {
+    let title: String
+    var foreground: Color = Theme.text0
+    var compact: Bool = false
+
+    public init(_ title: String, foreground: Color = Theme.text0, compact: Bool = false) {
+        self.title = title
+        self.foreground = foreground
+        self.compact = compact
+    }
+
+    public var body: some View {
+        Text(title)
+            .font(.system(size: compact ? 10.5 : 11.5, weight: .medium))
+            .foregroundColor(foreground)
+            .padding(.horizontal, compact ? 9 : 11)
+            .padding(.vertical, compact ? 4 : 5)
+            .background(Theme.controlSurface, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
     }
 }
 
@@ -317,7 +391,7 @@ public struct StudioKnob: View {
         let startDeg = 135.0
         let sweepDeg = 270.0
         let currentAngle = startDeg + normalized * sweepDeg
-        let activeColor = bypassed ? Theme.text2 : accent
+        let activeColor = bypassed ? Theme.text2 : accent.opacity(0.90)
         let tickLen = max(7.0, size * 0.21)
         let knobDia = size - 10
         let arcStroke: CGFloat = size >= 48 ? 3.0 : 2.5
@@ -540,7 +614,7 @@ public struct ModuleCard<Content: View>: View {
     let badge: String?
     @ViewBuilder let content: () -> Content
 
-    public init(title: String, enabled: Binding<Bool>? = nil, accent: Color = Theme.cyan, badge: String? = nil, @ViewBuilder content: @escaping () -> Content) {
+    public init(title: String, enabled: Binding<Bool>? = nil, accent: Color = Theme.accent, badge: String? = nil, @ViewBuilder content: @escaping () -> Content) {
         self.title = title
         self.enabled = enabled
         self.accent = accent
@@ -564,12 +638,7 @@ public struct ModuleCard<Content: View>: View {
                     .foregroundColor((enabled?.wrappedValue ?? true) ? Theme.text0 : Theme.text2)
                 Spacer()
                 if let badge = badge {
-                    Text(badge)
-                        .font(Theme.mono10)
-                        .foregroundColor(accent)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(accent.opacity(0.14), in: Capsule())
+                    VoxMetadataPill(badge, fontSize: 9.5)
                 }
             }
             content()

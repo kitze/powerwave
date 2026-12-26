@@ -9,13 +9,13 @@ private struct LiveLevelHeader: View {
         let m = meters.channelMeters[channelID] ?? MeterData()
         HStack(spacing: 10) {
             Text(m.inputPeakL <= -90 ? "IN --" : String(format: "IN %.1f", m.inputPeakL))
-                .font(Theme.mono10).foregroundColor(Theme.text2)
+                .font(Theme.mono10).foregroundColor(Theme.text1)
                 .frame(width: 58, alignment: .trailing)
             Text(m.outputPeakL <= -90 ? "OUT --" : String(format: "OUT %.1f", m.outputPeakL))
-                .font(Theme.mono10).foregroundColor(m.clipped ? Theme.coral : Theme.emerald)
+                .font(Theme.mono10).foregroundColor(m.clipped ? Theme.danger : Theme.text1)
                 .frame(width: 66, alignment: .trailing)
             Text(m.lufs <= -69 ? "-- LUFS" : String(format: "%.1f LUFS", m.lufs))
-                .font(Theme.mono10).foregroundColor(Theme.cyan)
+                .font(Theme.mono10).foregroundColor(Theme.text1)
                 .frame(width: 68, alignment: .trailing)
         }
         .monospacedDigit()
@@ -29,16 +29,16 @@ private struct StageGRBadge: View {
 
     var body: some View {
         let m = meters.channelMeters[channelID] ?? MeterData()
-        let (gr, maxDb, color): (Float, Float, Color) = {
+        let (gr, maxDb): (Float, Float) = {
             switch stage {
-            case .gate: return (m.gateGR, 36, Theme.emerald)
-            case .deEsser: return (m.deesserGR, 12, Theme.violet)
-            case .compressor: return (m.compGR, 18, Theme.amber)
-            case .limiter: return (m.limiterGR, 12, Theme.coral)
-            default: return (0, 12, Theme.cyan)
+            case .gate: return (m.gateGR, 36)
+            case .deEsser: return (m.deesserGR, 12)
+            case .compressor: return (m.compGR, 18)
+            case .limiter: return (m.limiterGR, 12)
+            default: return (0, 12)
             }
         }()
-        GainReductionBar(label: "", grDb: gr, maxDb: maxDb, color: color)
+        GainReductionBar(label: "", grDb: gr, maxDb: maxDb, color: Theme.silver)
             .frame(width: 112)
     }
 }
@@ -121,7 +121,7 @@ public struct VoiceStudioView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
                         HStack(spacing: 6) {
-                            ProAudioGlyph(kind: .eq, color: Theme.cyan, size: 13)
+                            ProAudioGlyph(kind: .eq, color: Theme.text1, size: 13)
                             Text("Spectrum & EQ")
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundColor(Theme.text1)
@@ -206,12 +206,12 @@ public struct VoiceStudioView: View {
         }()
 
         return ZStack {
-            StudioHardwareRadialBackdrop(cornerRadius: 14, accentGlow: Theme.cyan)
+            StudioHardwareBackdrop(cornerRadius: 14)
             HStack(spacing: 14) {
                 Button {
                     state.showMicPicker = true
                 } label: {
-                    FloatingHardwareCutoutView(mic: activeProfile, size: 92, shadowRadius: 12, shadowY: 5)
+                    FloatingHardwareCutoutView(mic: activeProfile, size: 92, shadowTier: .hero)
                         .frame(width: 96, height: 96)
                         .contentShape(Rectangle())
                 }
@@ -225,20 +225,10 @@ public struct VoiceStudioView: View {
                             .foregroundColor(Theme.text0)
                             .lineLimit(1)
                         if let cat = activeProfile?.category {
-                            Text(cat.rawValue)
-                                .font(.system(size: 9, weight: .medium, design: .monospaced))
-                                .foregroundColor(Theme.text2)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color.white.opacity(0.06), in: Capsule())
+                            VoxMetadataPill(cat.rawValue, fontSize: 9)
                         }
                         if let conn = activeProfile?.connection {
-                            Text(conn.rawValue)
-                                .font(.system(size: 9, weight: .bold, design: .monospaced))
-                                .foregroundColor(conn == .xlr ? Theme.amber : Theme.cyan)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color.black.opacity(0.45), in: Capsule())
+                            VoxMetadataPill(conn.rawValue, fontSize: 9)
                         }
                     }
 
@@ -248,27 +238,29 @@ public struct VoiceStudioView: View {
                         .lineLimit(1)
 
                     HStack(spacing: 7) {
-                        Button("Change Mic") {
+                        Button {
                             state.showMicPicker = true
+                        } label: {
+                            VoxSecondaryButtonLabel("Change Mic", compact: true)
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                        .buttonStyle(.plain)
                         .help("Choose from 20 tuned studio microphone profiles")
 
-                        Button("Setup Rig…") {
+                        Button {
                             state.openOnboarding(step: 1)
+                        } label: {
+                            VoxSecondaryButtonLabel("Setup Rig…", compact: true)
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                        .buttonStyle(.plain)
                         .help("Launch the 3-step hardware detection & mic check wizard")
 
                         if let match = autoMatchProfile {
-                            Button("Apply \(match.model)") {
+                            Button {
                                 state.selectMicrophoneProfile(match, forChannelID: channel.id, applyPreset: true)
+                            } label: {
+                                VoxPrimaryButtonLabel("Apply \(match.model)")
                             }
-                            .buttonStyle(.borderedProminent)
-                            .tint(Theme.emerald)
-                            .controlSize(.small)
+                            .buttonStyle(.plain)
                             .help("Auto-detected \(match.displayName) — click to load its matched studio EQ & dynamics")
                         }
                     }
@@ -281,13 +273,13 @@ public struct VoiceStudioView: View {
                     HStack(spacing: 10) {
                         Image(systemName: "arrow.right")
                             .font(.system(size: 11, weight: .semibold))
-                            .foregroundColor(Theme.text2)
+                            .foregroundColor(Theme.text1)
 
                         Button {
                             showInterfacePopover = true
                         } label: {
                             VStack(spacing: 2) {
-                                FloatingHardwareCutoutView(audioInterface: iface, width: 114, height: 68, shadowRadius: 10, shadowY: 4)
+                                FloatingHardwareCutoutView(audioInterface: iface, width: 114, height: 68, shadowTier: .hero)
                                 Text(iface.shortName)
                                     .font(.system(size: 9.5, weight: .medium, design: .monospaced))
                                     .foregroundColor(Theme.text2)
@@ -339,7 +331,7 @@ public struct VoiceStudioView: View {
                     apps: channel.kind.tappedApps,
                     size: 22,
                     fallbackSymbol: channel.sfSymbol,
-                    accent: Color(hexString: channel.accentHex)
+                    accent: Theme.text1
                 )
             }
             Text(channel.name)
@@ -449,20 +441,15 @@ public struct VoiceStudioView: View {
             } label: {
                 HStack(spacing: 5) {
                     Circle()
-                        .fill(isAppPassThrough ? Theme.text2 : (channel.dsp.bypassAll ? Theme.coral : Theme.emerald))
-                        .frame(width: 7, height: 7)
+                        .fill(isAppPassThrough || channel.dsp.bypassAll ? Theme.text2 : Theme.accent)
+                        .frame(width: 6, height: 6)
                     Text(isAppPassThrough ? "Pass-Through" : (channel.dsp.bypassAll ? "DSP Bypassed" : "DSP On"))
                         .font(.system(size: 12, weight: .medium))
-                        .foregroundColor(isAppPassThrough ? Theme.text1 : (channel.dsp.bypassAll ? Theme.coral : Theme.text0))
+                        .foregroundColor(isAppPassThrough || channel.dsp.bypassAll ? Theme.text1 : Theme.text0)
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
-                .background(
-                    isAppPassThrough
-                        ? Theme.controlSurface
-                        : (channel.dsp.bypassAll ? Theme.coral.opacity(0.16) : Theme.controlSurface),
-                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                )
+                .background(Theme.controlSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
             .buttonStyle(.plain)
             .help(isAppPassThrough
@@ -479,7 +466,7 @@ public struct VoiceStudioView: View {
 
         return HStack(spacing: 0) {
             VStack(spacing: 2) {
-                ProAudioGlyph(kind: .inputHPF, color: Theme.cyan.opacity(0.75), size: 11)
+                ProAudioGlyph(kind: .inputHPF, color: Theme.text1, size: 11)
                 StudioKnob(
                     label: "Gain",
                     value: Binding(
@@ -490,7 +477,7 @@ public struct VoiceStudioView: View {
                     defaultValue: 0,
                     unit: " dB",
                     decimals: 1,
-                    accent: Theme.cyan,
+                    accent: Theme.accent,
                     size: 54,
                     bipolar: true,
                     bypassed: channel.dsp.bypassAll,
@@ -501,7 +488,7 @@ public struct VoiceStudioView: View {
             .help("Input preamp trim before EQ and compression (double-click to reset to 0 dB)")
 
             VStack(spacing: 2) {
-                ProAudioGlyph(kind: .eq, color: Theme.cyan.opacity(0.75), size: 11)
+                ProAudioGlyph(kind: .eq, color: Theme.text1, size: 11)
                 StudioKnob(
                     label: "Warmth",
                     value: Binding(
@@ -518,7 +505,7 @@ public struct VoiceStudioView: View {
                     defaultValue: 0,
                     unit: " dB",
                     decimals: 1,
-                    accent: Theme.cyan,
+                    accent: Theme.accent,
                     size: 54,
                     bipolar: true,
                     bypassed: channel.dsp.bypassAll || !channel.dsp.eqEnabled,
@@ -529,7 +516,7 @@ public struct VoiceStudioView: View {
             .help("Low-shelf body around 110 Hz — add chest warmth or reduce boominess")
 
             VStack(spacing: 2) {
-                ProAudioGlyph(kind: .eq, color: Theme.emerald.opacity(0.8), size: 11)
+                ProAudioGlyph(kind: .eq, color: Theme.text1, size: 11)
                 StudioKnob(
                     label: "Presence",
                     value: Binding(
@@ -546,7 +533,7 @@ public struct VoiceStudioView: View {
                     defaultValue: 0,
                     unit: " dB",
                     decimals: 1,
-                    accent: Theme.emerald,
+                    accent: Theme.accent,
                     size: 54,
                     bipolar: true,
                     bypassed: channel.dsp.bypassAll || !channel.dsp.eqEnabled,
@@ -557,7 +544,7 @@ public struct VoiceStudioView: View {
             .help("Mid-high clarity around 3.6 kHz — helps speech cut cleanly through a mix")
 
             VStack(spacing: 2) {
-                ProAudioGlyph(kind: .deEsser, color: Theme.violet.opacity(0.8), size: 11)
+                ProAudioGlyph(kind: .deEsser, color: Theme.text1, size: 11)
                 StudioKnob(
                     label: "Air",
                     value: Binding(
@@ -574,7 +561,7 @@ public struct VoiceStudioView: View {
                     defaultValue: 0,
                     unit: " dB",
                     decimals: 1,
-                    accent: Theme.violet,
+                    accent: Theme.accent,
                     size: 54,
                     bipolar: true,
                     bypassed: channel.dsp.bypassAll || !channel.dsp.eqEnabled,
@@ -585,7 +572,7 @@ public struct VoiceStudioView: View {
             .help("High-shelf sparkle above 9.5 kHz for crisp broadcast sheen")
 
             VStack(spacing: 2) {
-                ProAudioGlyph(kind: .compressor, color: Theme.amber.opacity(0.85), size: 11)
+                ProAudioGlyph(kind: .compressor, color: Theme.text1, size: 11)
                 StudioKnob(
                     label: "Comp",
                     value: Binding(
@@ -600,7 +587,7 @@ public struct VoiceStudioView: View {
                     defaultValue: -18,
                     unit: " dB",
                     decimals: 0,
-                    accent: Theme.amber,
+                    accent: Theme.accent,
                     size: 54,
                     bipolar: false,
                     invertedDisplay: true,
@@ -625,7 +612,7 @@ public struct VoiceStudioView: View {
         return HStack(spacing: 12) {
             ProAudioGlyph(
                 kind: .isolation,
-                color: channel.voiceIsolationEnabled ? Theme.violet : Theme.text2,
+                color: channel.voiceIsolationEnabled ? Theme.text1 : Theme.text2,
                 size: 16
             )
             Text("Voice Isolation")
@@ -641,6 +628,7 @@ public struct VoiceStudioView: View {
             ))
             .labelsHidden()
             .toggleStyle(.switch)
+            .tint(Theme.accent)
             .controlSize(.small)
             .help("Enable Apple Neural Engine background noise & reverb removal (adds 76 ms on Stream/MicFX; skipped automatically on DSP Only Monitor)")
 
@@ -658,14 +646,14 @@ public struct VoiceStudioView: View {
                         if !editing { state.channelDidMutate(channel, liveDrag: false) }
                     }
                 )
-                .tint(Theme.violet)
+                .tint(Theme.accent)
                 .frame(maxWidth: 160)
                 .controlSize(.small)
                 .help("Voice Isolation wet/dry intensity")
 
                 Text("\(Int((channel.voiceIsolationStrength * 100).rounded()))%")
                     .font(Theme.mono11)
-                    .foregroundColor(Theme.violet)
+                    .foregroundColor(Theme.text1)
                     .monospacedDigit()
                     .frame(width: 38, alignment: .trailing)
             }
@@ -675,7 +663,7 @@ public struct VoiceStudioView: View {
             if channel.voiceIsolationEnabled {
                 Text(skippedANE ? "76 ms · Skipped on Monitor" : "76 ms · Active on Monitor")
                     .font(Theme.mono10)
-                    .foregroundColor(skippedANE ? Theme.emerald : Theme.amber)
+                    .foregroundColor(Theme.text1)
             }
         }
         .padding(.horizontal, 14)
@@ -744,7 +732,7 @@ public struct VoiceStudioView: View {
             }
         }
         .background(Theme.raisedSurface, in: shape)
-        .overlay(shape.strokeBorder(isExpanded ? accent.opacity(0.45) : Theme.hairline, lineWidth: 0.75))
+        .overlay(shape.strokeBorder(isExpanded ? Theme.accent.opacity(0.35) : Theme.hairline, lineWidth: 0.75))
     }
 
     @ViewBuilder
@@ -761,7 +749,7 @@ public struct VoiceStudioView: View {
                     range: 10...100,
                     unit: "%",
                     decimals: 0,
-                    accent: Theme.violet
+                    accent: Theme.accent
                 )
             }
         case .inputHPF:
@@ -775,7 +763,7 @@ public struct VoiceStudioView: View {
                         ),
                         range: -12...24,
                         unit: " dB",
-                        accent: Theme.cyan
+                        accent: Theme.accent
                     )
                     StudioSliderRow(
                         label: "HPF Cutoff (24 dB/oct)",
@@ -786,7 +774,7 @@ public struct VoiceStudioView: View {
                         range: 30...180,
                         unit: " Hz",
                         decimals: 0,
-                        accent: Theme.coral
+                        accent: Theme.accent
                     )
                 }
                 HStack {
@@ -809,7 +797,7 @@ public struct VoiceStudioView: View {
                     range: -70...(-15),
                     unit: " dB",
                     decimals: 0,
-                    accent: Theme.emerald
+                    accent: Theme.accent
                 )
                 StudioSliderRow(
                     label: "Floor",
@@ -820,7 +808,7 @@ public struct VoiceStudioView: View {
                     range: -60...0,
                     unit: " dB",
                     decimals: 0,
-                    accent: Theme.emerald
+                    accent: Theme.accent
                 )
                 StudioSliderRow(
                     label: "Release",
@@ -831,7 +819,7 @@ public struct VoiceStudioView: View {
                     range: 20...600,
                     unit: " ms",
                     decimals: 0,
-                    accent: Theme.emerald
+                    accent: Theme.accent
                 )
             }
         case .eq:
@@ -854,7 +842,7 @@ public struct VoiceStudioView: View {
                     range: 4500...9500,
                     unit: " Hz",
                     decimals: 0,
-                    accent: Theme.violet
+                    accent: Theme.accent
                 )
                 StudioSliderRow(
                     label: "Threshold",
@@ -865,7 +853,7 @@ public struct VoiceStudioView: View {
                     range: -40...(-8),
                     unit: " dB",
                     decimals: 0,
-                    accent: Theme.violet
+                    accent: Theme.accent
                 )
                 StudioSliderRow(
                     label: "Max Cut",
@@ -876,7 +864,7 @@ public struct VoiceStudioView: View {
                     range: 0...14,
                     unit: " dB",
                     decimals: 1,
-                    accent: Theme.violet
+                    accent: Theme.accent
                 )
             }
         case .compressor:
@@ -890,7 +878,7 @@ public struct VoiceStudioView: View {
                     range: -36...(-4),
                     unit: " dB",
                     decimals: 0,
-                    accent: Theme.amber
+                    accent: Theme.accent
                 )
                 StudioSliderRow(
                     label: "Ratio",
@@ -901,7 +889,7 @@ public struct VoiceStudioView: View {
                     range: 1.2...10.0,
                     unit: ":1",
                     decimals: 1,
-                    accent: Theme.amber
+                    accent: Theme.accent
                 )
                 StudioSliderRow(
                     label: "Makeup",
@@ -912,7 +900,7 @@ public struct VoiceStudioView: View {
                     range: 0...16,
                     unit: " dB",
                     decimals: 1,
-                    accent: Theme.amber
+                    accent: Theme.accent
                 )
             }
         case .limiter:
@@ -926,7 +914,7 @@ public struct VoiceStudioView: View {
                     range: -6.0...(-0.1),
                     unit: " dBTP",
                     decimals: 1,
-                    accent: Theme.coral
+                    accent: Theme.accent
                 )
                 StudioSliderRow(
                     label: "Release",
@@ -937,7 +925,7 @@ public struct VoiceStudioView: View {
                     range: 20...300,
                     unit: " ms",
                     decimals: 0,
-                    accent: Theme.coral
+                    accent: Theme.accent
                 )
             }
         case .plugins:
@@ -946,18 +934,13 @@ public struct VoiceStudioView: View {
                     HStack(spacing: 8) {
                         Button { state.toggleFXSlotBypass(channelID: channel.id, slotID: slot.id) } label: {
                             Circle()
-                                .fill(slot.bypassed ? Theme.text2.opacity(0.35) : Theme.emerald)
+                                .fill(slot.bypassed ? Theme.text2.opacity(0.35) : Theme.accent)
                                 .frame(width: 8, height: 8)
                         }
                         .buttonStyle(.plain)
                         .help(slot.bypassed ? "Enable \(slot.plugin.name)" : "Bypass \(slot.plugin.name)")
 
-                        Text(slot.plugin.format.rawValue)
-                            .font(.system(size: 9, weight: .bold, design: .monospaced))
-                            .foregroundColor(slot.plugin.format == .audioUnit ? Theme.cyan : Theme.violet)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 2)
-                            .background(Theme.recessedTrack, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                        VoxMetadataPill(slot.plugin.format.rawValue, fontSize: 9)
 
                         Text(slot.plugin.name)
                             .font(.system(size: 12, weight: .medium))
@@ -1012,10 +995,10 @@ public struct VoiceStudioView: View {
                             .foregroundColor(Theme.text2)
                     }
                     Spacer()
-                    Button("+ Add Plugin", action: onOpenPluginBrowser)
-                        .buttonStyle(.borderedProminent)
-                        .tint(Theme.cyan)
-                        .controlSize(.small)
+                    Button(action: onOpenPluginBrowser) {
+                        VoxPrimaryButtonLabel("+ Add Plugin")
+                    }
+                    .buttonStyle(.plain)
                 }
             }
         }
@@ -1035,16 +1018,7 @@ public struct VoiceStudioView: View {
     }
 
     private func stageAccent(_ stage: ChainStage) -> Color {
-        switch stage {
-        case .isolation: return Theme.violet
-        case .inputHPF: return Theme.coral
-        case .gate: return Theme.emerald
-        case .eq: return Theme.cyan
-        case .deEsser: return Theme.violet
-        case .compressor: return Theme.amber
-        case .limiter: return Theme.coral
-        case .plugins: return Theme.cyan
-        }
+        Theme.accent
     }
 
     private func stageToggleBinding(_ stage: ChainStage) -> Binding<Bool>? {
@@ -1077,10 +1051,10 @@ public struct VoiceStudioView: View {
         HStack(spacing: 8) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.system(size: 11))
-                .foregroundColor(Theme.amber)
+                .foregroundColor(Theme.warning)
             Text(err)
                 .font(Theme.mono10)
-                .foregroundColor(Theme.amber)
+                .foregroundColor(Theme.text1)
                 .lineLimit(2)
             Spacer()
             Button("Reconnect") {
@@ -1091,7 +1065,7 @@ public struct VoiceStudioView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
-        .background(Theme.amber.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.amber.opacity(0.4), lineWidth: 0.75))
+        .background(Theme.raisedSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.warning.opacity(0.28), lineWidth: 0.75))
     }
 }

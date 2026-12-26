@@ -19,7 +19,7 @@ public struct ProAudioGlyph: View {
     let color: Color
     let size: CGFloat
 
-    public init(kind: DSPGlyphKind, color: Color = Theme.cyan, size: CGFloat = 14) {
+    public init(kind: DSPGlyphKind, color: Color = Theme.text1, size: CGFloat = 14) {
         self.kind = kind
         self.color = color
         self.size = size
@@ -191,13 +191,13 @@ public struct StageGlyphBadge: View {
     public var body: some View {
         ZStack {
             RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .fill(enabled ? accent.opacity(0.14) : Theme.recessedTrack)
-            ProAudioGlyph(kind: kind, color: enabled ? accent : Theme.text2.opacity(0.5), size: size * 0.62)
+                .fill(enabled ? Color.white.opacity(0.06) : Theme.recessedTrack)
+            ProAudioGlyph(kind: kind, color: enabled ? Theme.text1 : Theme.text2.opacity(0.45), size: size * 0.62)
         }
         .frame(width: size, height: size)
         .overlay(
             RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .strokeBorder(enabled ? accent.opacity(0.45) : Theme.hairline, lineWidth: 0.75)
+                .strokeBorder(Theme.hairline, lineWidth: 0.75)
         )
     }
 }

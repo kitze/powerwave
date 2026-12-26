@@ -68,7 +68,7 @@ private struct AuditionLiveMeterLabel: View {
             Text(telemetry.auditionLufs <= -69 ? "LUFS --" : String(format: "LUFS %.1f", telemetry.auditionLufs))
         }
         .font(Theme.mono10)
-        .foregroundColor(Theme.cyan)
+        .foregroundColor(Theme.text1)
         .monospacedDigit()
     }
 }
@@ -254,27 +254,16 @@ public struct VoiceLabHistoryView: View {
         let s = take.snapshot
         let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
 
-        return HStack(spacing: 0) {
-            RoundedRectangle(cornerRadius: 2)
-                .fill(isSelected ? Theme.cyan : (isCompare ? Theme.violet : Color.clear))
-                .frame(width: 3)
-                .padding(.vertical, 8)
-
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 4) {
-                    Text(s.label)
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(isSelected ? Theme.text0 : Theme.text1)
-                        .lineLimit(1)
-                    Spacer(minLength: 2)
-                    if isCompare {
-                        Text("B")
-                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
-                            .foregroundColor(Theme.windowBg)
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 1)
-                            .background(Theme.violet, in: Capsule())
-                    }
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 4) {
+                Text(s.label)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(isSelected ? Theme.text0 : Theme.text1)
+                    .lineLimit(1)
+                Spacer(minLength: 2)
+                if isCompare {
+                    VoxMetadataPill("B", fontSize: 8.5)
+                }
                     Menu {
                         Button(isCompare ? "Clear Compare B" : "Compare as Take B") {
                             state.toggleCompareTake(take)
@@ -320,12 +309,7 @@ public struct VoiceLabHistoryView: View {
                 .foregroundColor(Theme.text2)
 
                 HStack(spacing: 5) {
-                    Text(s.dsp.activePresetName.replacingOccurrences(of: "SM7B ", with: ""))
-                        .font(.system(size: 9.5, weight: .medium))
-                        .foregroundColor(Theme.cyan)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(Theme.cyan.opacity(0.14), in: Capsule())
+                    VoxMetadataPill(s.dsp.activePresetName.replacingOccurrences(of: "SM7B ", with: ""), fontSize: 9)
                         .lineLimit(1)
                     Spacer(minLength: 2)
                     Text(String(format: "%.1f LUFS", s.metrics.processed.integratedLufs))
@@ -334,16 +318,15 @@ public struct VoiceLabHistoryView: View {
                         .monospacedDigit()
                 }
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 7)
-        }
-        .background(isSelected ? Theme.raisedSurface : Theme.deckBg.opacity(0.45), in: shape)
-        .overlay(
-            shape.strokeBorder(
-                isSelected ? Theme.cyan.opacity(0.55) : (isCompare ? Theme.violet.opacity(0.45) : Theme.hairline),
-                lineWidth: isSelected ? 1.1 : 0.6
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(isSelected ? Theme.raisedSurface : Theme.deckBg.opacity(0.45), in: shape)
+            .overlay(
+                shape.strokeBorder(
+                    isSelected ? Theme.accent.opacity(0.70) : Theme.hairline,
+                    lineWidth: isSelected ? 1.25 : 0.6
+                )
             )
-        )
         .contentShape(shape)
         .onTapGesture {
             state.selectVoiceLabTake(take)
@@ -389,12 +372,7 @@ public struct VoiceLabHistoryView: View {
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundColor(Theme.text0)
                     .lineLimit(1)
-                Text(take.snapshot.dsp.activePresetName.replacingOccurrences(of: "SM7B ", with: ""))
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundColor(Theme.cyan)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(Theme.cyan.opacity(0.14), in: Capsule())
+                VoxMetadataPill(take.snapshot.dsp.activePresetName.replacingOccurrences(of: "SM7B ", with: ""), fontSize: 9.5)
                     .lineLimit(1)
                 Spacer(minLength: 4)
                 Text(Self.rowDateFormatter.string(from: take.snapshot.createdAt))
@@ -477,7 +455,7 @@ public struct VoiceLabHistoryView: View {
         let lowerBuckets = isAudition && !state.voiceLabAuditionWaveform.isEmpty
             ? state.voiceLabAuditionWaveform
             : state.voiceLabProcWaveform
-        let lowerAccent = isAudition ? Theme.cyan : Theme.emerald
+        let lowerAccent = Theme.accent
         let lowerLabel = isAudition ? "AUDITION" : "PROCESSED"
         let lowerBadge = isAudition
             ? state.voiceLabAuditionPresetName
@@ -524,7 +502,7 @@ public struct VoiceLabHistoryView: View {
             // Row 1: Title + Undo + Apply to Live Mic (separate from pills so zero clipping ever!)
             HStack(spacing: 8) {
                 HStack(spacing: 6) {
-                    ProAudioGlyph(kind: .eq, color: Theme.cyan, size: 13)
+                    ProAudioGlyph(kind: .eq, color: Theme.text1, size: 13)
                     Text("Live Preset Audition")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundColor(Theme.text0)
@@ -542,12 +520,7 @@ public struct VoiceLabHistoryView: View {
                 Button {
                     state.applyAuditionToLiveMic(channelID: channel.id)
                 } label: {
-                    Text("Apply to Live Mic")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(Theme.windowBg)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 5)
-                        .background(Theme.cyan, in: Capsule())
+                    VoxPrimaryButtonLabel("Apply to Live Mic", isCapsule: true)
                 }
                 .buttonStyle(.plain)
                 .help("Copy these audition DSP & Voice Isolation settings directly to your live mic (keeps faders & monitor tap mode)")
@@ -568,10 +541,10 @@ public struct VoiceLabHistoryView: View {
                     } label: {
                         Text(chipLabel)
                             .font(.system(size: 10.5, weight: selected ? .semibold : .medium))
-                            .foregroundColor(selected ? Theme.windowBg : Theme.text0)
+                            .foregroundColor(selected ? Theme.accent : Theme.text0)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 4.5)
-                            .background(selected ? Theme.cyan : Theme.controlSurface, in: Capsule())
+                            .background(selected ? Theme.accent.opacity(0.14) : Theme.controlSurface, in: Capsule())
                     }
                     .buttonStyle(.plain)
                     .fixedSize()
@@ -637,7 +610,7 @@ public struct VoiceLabHistoryView: View {
                     defaultValue: 0,
                     unit: " dB",
                     decimals: 1,
-                    accent: Theme.emerald,
+                    accent: Theme.accent,
                     size: 38,
                     bipolar: true
                 )
@@ -658,7 +631,7 @@ public struct VoiceLabHistoryView: View {
                     defaultValue: 0,
                     unit: " dB",
                     decimals: 1,
-                    accent: Theme.violet,
+                    accent: Theme.accent,
                     size: 38,
                     bipolar: true
                 )
@@ -680,7 +653,7 @@ public struct VoiceLabHistoryView: View {
                     defaultValue: -18,
                     unit: " dB",
                     decimals: 0,
-                    accent: Theme.amber,
+                    accent: Theme.accent,
                     size: 38,
                     invertedDisplay: true
                 )
@@ -722,11 +695,9 @@ public struct VoiceLabHistoryView: View {
         let raw = take.snapshot.metrics.raw
         let isAudition = (activeSourceSlot == .takeAAudition)
         let activeMetrics = (isAudition ? state.voiceLabAuditionMetrics : nil) ?? take.snapshot.metrics.processed
-        let accent = isAudition ? Theme.cyan : Theme.emerald
-
         return VStack(spacing: 4) {
-            metricRow("Raw", m: raw, color: Theme.silver)
-            metricRow(isAudition ? "Audition" : "Processed", m: activeMetrics, color: accent)
+            metricRow("Raw", m: raw, color: Theme.metadata)
+            metricRow(isAudition ? "Audition" : "Processed", m: activeMetrics, color: Theme.metadata)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -763,11 +734,11 @@ public struct VoiceLabHistoryView: View {
             HStack(spacing: 6) {
                 Text("Compare")
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(Theme.violet)
-                compareSlotButton("A Raw", slot: .takeARaw, accent: Theme.silver)
-                compareSlotButton("A Proc", slot: .takeAProcessed, accent: Theme.emerald)
-                compareSlotButton("B Raw", slot: .takeBRaw, accent: Theme.amber)
-                compareSlotButton("B Proc", slot: .takeBProcessed, accent: Theme.violet)
+                    .foregroundColor(Theme.metadata)
+                compareSlotButton("A Raw", slot: .takeARaw)
+                compareSlotButton("A Proc", slot: .takeAProcessed)
+                compareSlotButton("B Raw", slot: .takeBRaw)
+                compareSlotButton("B Proc", slot: .takeBProcessed)
                 Spacer()
                 Button("Clear") { state.toggleCompareTake(takeB) }
                     .buttonStyle(.plain)
@@ -778,12 +749,7 @@ public struct VoiceLabHistoryView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 4) {
                         ForEach(diffs) { d in
-                            Text(d.summary)
-                                .font(.system(size: 9, weight: .medium, design: .monospaced))
-                                .foregroundColor(Theme.amber)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Theme.amber.opacity(0.12), in: Capsule())
+                            VoxMetadataPill(d.summary, fontSize: 9)
                         }
                     }
                 }
@@ -791,17 +757,17 @@ public struct VoiceLabHistoryView: View {
         }
         .padding(10)
         .background(Theme.recessedTrack, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.violet.opacity(0.4), lineWidth: 0.75))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 0.75))
     }
 
-    private func compareSlotButton(_ title: String, slot: VoiceLabRecorder.PlaybackSlot, accent: Color) -> some View {
+    private func compareSlotButton(_ title: String, slot: VoiceLabRecorder.PlaybackSlot) -> some View {
         let active = state.voiceLabPlaying && state.voiceLabPlaybackSlot == slot
         return Button(title) { state.playOrSwitchVoiceLab(slot: slot) }
             .font(.system(size: 10, weight: .semibold))
-            .foregroundColor(active ? Theme.windowBg : accent)
+            .foregroundColor(active ? Theme.windowBg : Theme.text0)
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
-            .background(active ? accent : Theme.controlSurface, in: Capsule())
+            .background(active ? Theme.accent : Theme.controlSurface, in: Capsule())
             .buttonStyle(.plain)
     }
 

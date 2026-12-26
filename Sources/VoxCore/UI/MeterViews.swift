@@ -127,7 +127,7 @@ public struct GainReductionBar: View {
     let maxDb: Float
     let color: Color
 
-    public init(label: String, grDb: Float, maxDb: Float = 18.0, color: Color = Theme.amber) {
+    public init(label: String, grDb: Float, maxDb: Float = 18.0, color: Color = Theme.silver) {
         self.label = label
         self.grDb = grDb
         self.maxDb = maxDb

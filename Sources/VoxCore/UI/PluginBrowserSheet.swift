@@ -39,10 +39,10 @@ public struct PluginBrowserSheet: View {
                 Button("Rescan") { state.rescanPlugins() }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                Button("Done") { dismiss() }
-                    .buttonStyle(.borderedProminent)
-                    .tint(Theme.cyan)
-                    .controlSize(.small)
+                Button { dismiss() } label: {
+                    VoxPrimaryButtonLabel("Done")
+                }
+                .buttonStyle(.plain)
             }
 
             HStack(spacing: 8) {
@@ -62,13 +62,8 @@ public struct PluginBrowserSheet: View {
 
             List(filtered) { plugin in
                 HStack(spacing: 10) {
-                    Text(plugin.format.rawValue)
-                        .font(.system(size: 9, weight: .bold, design: .monospaced))
-                        .foregroundColor(plugin.format == .audioUnit ? Theme.cyan : Theme.violet)
-                        .frame(width: 34)
-                        .padding(.vertical, 2)
-                        .background(Theme.bg0)
-                        .cornerRadius(4)
+                    VoxMetadataPill(plugin.format.rawValue, fontSize: 9)
+                        .frame(width: 40)
 
                     VStack(alignment: .leading, spacing: 2) {
                         Text(plugin.name)
@@ -81,13 +76,13 @@ public struct PluginBrowserSheet: View {
 
                     Spacer()
 
-                    Button("Add") {
+                    Button {
                         state.addFXPlugin(plugin, toChannelID: targetChannelID)
                         dismiss()
+                    } label: {
+                        VoxSecondaryButtonLabel("Add", compact: true)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(Theme.cyan)
-                    .controlSize(.small)
+                    .buttonStyle(.plain)
                 }
                 .padding(.vertical, 2)
             }
@@ -221,9 +216,14 @@ public struct AddAppTapSheet: View {
                     Spacer()
 
                     if app.isActiveAudio {
-                        Text("ACTIVE")
-                            .font(.system(size: 9, weight: .bold, design: .monospaced))
-                            .foregroundColor(Theme.emerald)
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(Theme.signal)
+                                .frame(width: 5, height: 5)
+                            Text("ACTIVE")
+                                .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                                .foregroundColor(Theme.metadata)
+                        }
                     }
 
                     Button("Add") {
@@ -242,17 +242,17 @@ public struct AddAppTapSheet: View {
                     TextField("Group name (e.g. Music, Browser, Comms)", text: $ui.groupName)
                         .textFieldStyle(.roundedBorder)
                         .controlSize(.small)
-                    Button("Add Group (\(ui.selectedBundleIDs.count))") {
+                    Button {
                         let byID = Dictionary(uniqueKeysWithValues: ui.apps.map { ($0.bundleID, $0.name) })
                         let selected = ui.selectedBundleIDs.sorted().map { bid in
                             TappedApp(bundleID: bid, appName: byID[bid] ?? bid)
                         }
                         state.addAppTapChannel(apps: selected, name: ui.groupName.isEmpty ? nil : ui.groupName)
                         dismiss()
+                    } label: {
+                        VoxPrimaryButtonLabel("Add Group (\(ui.selectedBundleIDs.count))")
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(Theme.cyan)
-                    .controlSize(.small)
+                    .buttonStyle(.plain)
                     .help("Create one mixer strip combining all selected apps")
                 }
                 .padding(.top, 2)
@@ -310,15 +310,15 @@ public struct AddAppTapSheet: View {
                     case .xlrInterface(let ifaceID, let iface, _, _, _):
                         HStack(spacing: 10) {
                             if let profile = InterfaceLibrary.profile(id: ifaceID) {
-                                FloatingHardwareCutoutView(audioInterface: profile, width: 64, height: 40, shadowRadius: 6, shadowY: 2)
+                                FloatingHardwareCutoutView(audioInterface: profile, width: 64, height: 40, shadowTier: .thumbnail)
                             } else {
                                 Image(systemName: "cable.connector")
                                     .font(.system(size: 16, weight: .semibold))
-                                    .foregroundColor(Theme.cyan)
+                                    .foregroundColor(Theme.text1)
                             }
                             Text("\(iface) — pick your XLR mic in Studio after adding")
                                 .font(.system(size: 11))
-                                .foregroundColor(Theme.cyan)
+                                .foregroundColor(Theme.text1)
                         }
                     case .generic(let name):
                         Text(name)

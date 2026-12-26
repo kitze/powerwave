@@ -19,7 +19,7 @@ public struct LiveRecordingWaveformView: View {
             )
             WaveformLane(
                 label: "PROCESSED",
-                accent: Theme.emerald,
+                accent: Theme.accent,
                 buckets: telemetry.liveProcWaveform,
                 progress: telemetry.recordProgress,
                 badge: "LIVE"
@@ -58,7 +58,7 @@ public struct LiveRecordingWaveformView: View {
                         .foregroundColor(Theme.text1)
                     Text(badge)
                         .font(.system(size: 10, weight: .medium, design: .monospaced))
-                        .foregroundColor(accent)
+                        .foregroundColor(Theme.metadata)
                         .monospacedDigit()
                 }
                 .padding(.horizontal, 8)
@@ -216,14 +216,9 @@ public struct ScrubbableWaveformLane: View {
                 HStack(spacing: 6) {
                     Text(label)
                         .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                        .foregroundColor(accent)
+                        .foregroundColor(Theme.metadata)
                     if let badge = badgeText, !badge.isEmpty {
-                        Text(badge)
-                            .font(.system(size: 10, weight: .medium, design: .monospaced))
-                            .foregroundColor(Theme.text0)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1)
-                            .background(accent.opacity(0.18), in: Capsule())
+                        VoxMetadataPill(badge, fontSize: 9.5)
                     }
                     Spacer()
                 }

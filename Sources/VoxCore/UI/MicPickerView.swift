@@ -10,38 +10,30 @@ private final class InterfacePickerUIState: ObservableObject {
     @Published var query: String = ""
 }
 
-/// Shared studio radial card backdrop used behind transparent RGBA mic & interface cutouts.
-public struct StudioHardwareRadialBackdrop: View {
+/// Lifted flat graphite hardware backdrop — silhouette separation with zero white spotlight or glow.
+public struct StudioHardwareBackdrop: View {
     public var cornerRadius: CGFloat
-    public var accentGlow: Color
 
-    public init(cornerRadius: CGFloat = 12, accentGlow: Color = Theme.cyan) {
+    public init(cornerRadius: CGFloat = 12) {
         self.cornerRadius = cornerRadius
-        self.accentGlow = accentGlow
     }
 
     public var body: some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        ZStack {
-            RadialGradient(
-                colors: [
-                    Color(hex: 0x262933),
-                    Color(hex: 0x15171D),
-                    Color(hex: 0x0E0F13)
+        shape.fill(
+            LinearGradient(
+                stops: [
+                    .init(color: Color(hex: 0x37393F), location: 0),
+                    .init(color: Color(hex: 0x303238), location: 0.55),
+                    .init(color: Color(hex: 0x26282D), location: 1)
                 ],
-                center: UnitPoint(x: 0.5, y: 0.42),
-                startRadius: 8,
-                endRadius: 120
+                startPoint: .top,
+                endPoint: .bottom
             )
-            RadialGradient(
-                colors: [accentGlow.opacity(0.09), Color.clear],
-                center: UnitPoint(x: 0.5, y: 0.48),
-                startRadius: 4,
-                endRadius: 80
-            )
-        }
-        .clipShape(shape)
-        .overlay(shape.strokeBorder(Color.white.opacity(0.07), lineWidth: 0.75))
+        )
+        .overlay(
+            shape.strokeBorder(Color.white.opacity(0.08), lineWidth: 0.75)
+        )
     }
 }
 
@@ -52,37 +44,60 @@ public struct FloatingHardwareCutoutView: View {
         case audioInterface(AudioInterfaceProfile?)
     }
 
+    public enum ShadowTier {
+        case hero      // 32%, r=7, y=4
+        case gallery   // 30%, r=5, y=3
+        case thumbnail // 22%, r=2, y=1
+
+        var opacity: Double {
+            switch self {
+            case .hero: return 0.32
+            case .gallery: return 0.30
+            case .thumbnail: return 0.22
+            }
+        }
+        var radius: CGFloat {
+            switch self {
+            case .hero: return 7
+            case .gallery: return 5
+            case .thumbnail: return 2
+            }
+        }
+        var y: CGFloat {
+            switch self {
+            case .hero: return 4
+            case .gallery: return 3
+            case .thumbnail: return 1
+            }
+        }
+    }
+
     let subject: Subject
     let width: CGFloat
     let height: CGFloat
-    var shadowRadius: CGFloat = 10
-    var shadowY: CGFloat = 5
+    let shadowTier: ShadowTier
 
     public init(
         mic: MicrophoneProfile?,
         size: CGFloat,
-        shadowRadius: CGFloat = 10,
-        shadowY: CGFloat = 5
+        shadowTier: ShadowTier = .gallery
     ) {
         self.subject = .microphone(mic)
         self.width = size
         self.height = size
-        self.shadowRadius = shadowRadius
-        self.shadowY = shadowY
+        self.shadowTier = shadowTier
     }
 
     public init(
         audioInterface: AudioInterfaceProfile?,
         width: CGFloat,
         height: CGFloat,
-        shadowRadius: CGFloat = 10,
-        shadowY: CGFloat = 5
+        shadowTier: ShadowTier = .hero
     ) {
         self.subject = .audioInterface(audioInterface)
         self.width = width
         self.height = height
-        self.shadowRadius = shadowRadius
-        self.shadowY = shadowY
+        self.shadowTier = shadowTier
     }
 
     private var loadedImage: NSImage? {
@@ -109,15 +124,15 @@ public struct FloatingHardwareCutoutView: View {
                     .interpolation(.high)
                     .aspectRatio(contentMode: .fit)
                     .frame(width: width, height: height)
-                    .shadow(color: .black.opacity(0.55), radius: shadowRadius, x: 0, y: shadowY)
+                    .shadow(color: .black.opacity(shadowTier.opacity), radius: shadowTier.radius, x: 0, y: shadowTier.y)
             } else {
                 ZStack {
                     Circle()
-                        .fill(Theme.controlSurface.opacity(0.65))
+                        .fill(Color.white.opacity(0.06))
                         .frame(width: min(width, height) * 0.72, height: min(width, height) * 0.72)
                     Image(systemName: fallbackSymbol)
                         .font(.system(size: min(width, height) * 0.34, weight: .semibold))
-                        .foregroundColor(Theme.cyan)
+                        .foregroundColor(Theme.text1)
                 }
                 .frame(width: width, height: height)
             }
@@ -125,7 +140,7 @@ public struct FloatingHardwareCutoutView: View {
     }
 }
 
-/// Crisp small badge thumbnail (channel strip / header) rendering transparent mic PNG over subtle radial dark tile.
+/// Crisp small badge thumbnail (channel strip / header) rendering transparent mic PNG over lifted graphite tile.
 public struct MicThumbnailView: View {
     let profile: MicrophoneProfile?
     let size: CGFloat
@@ -140,21 +155,49 @@ public struct MicThumbnailView: View {
     public var body: some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         ZStack {
-            StudioHardwareRadialBackdrop(cornerRadius: cornerRadius, accentGlow: Theme.cyan)
+            StudioHardwareBackdrop(cornerRadius: cornerRadius)
             if let p = profile, let img = MicImageLoader.image(forImageName: p.imageName) {
                 Image(nsImage: img)
                     .resizable()
                     .interpolation(.high)
                     .aspectRatio(contentMode: .fit)
                     .padding(max(1.5, size * 0.06))
+                    .shadow(color: .black.opacity(0.22), radius: 2, x: 0, y: 1)
             } else {
                 Image(systemName: "mic.fill")
                     .font(.system(size: size * 0.44, weight: .semibold))
-                    .foregroundColor(Theme.cyan)
+                    .foregroundColor(Theme.text1)
             }
         }
         .frame(width: size, height: size)
         .clipShape(shape)
+    }
+}
+
+private struct GalleryPrimaryActionButton: View {
+    let title: String
+    let isActive: Bool
+    let action: () -> Void
+    @State private var isHovering: Bool = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                if isActive {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundColor(Theme.accent)
+                }
+                Text(title)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(isActive ? Theme.text0 : (isHovering ? Theme.accent : Theme.text0))
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4.5)
+            .background(Theme.controlSurface, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovering = $0 }
     }
 }
 
@@ -190,12 +233,13 @@ public struct InterfacePickerPopover: View {
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundColor(Theme.text0)
                 Spacer()
-                Button("Auto-Detect") {
+                Button {
                     state.selectInterfaceProfile(nil, forChannelID: channelID)
                     isPresented = false
+                } label: {
+                    VoxSecondaryButtonLabel("Auto-Detect", compact: true)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                .buttonStyle(.plain)
                 .help("Clear manual override and auto-detect interface from CoreAudio")
             }
 
@@ -214,34 +258,41 @@ public struct InterfacePickerPopover: View {
                         } label: {
                             VStack(alignment: .leading, spacing: 6) {
                                 ZStack {
-                                    StudioHardwareRadialBackdrop(
-                                        cornerRadius: 8,
-                                        accentGlow: isActive ? Theme.emerald : Theme.cyan
-                                    )
+                                    StudioHardwareBackdrop(cornerRadius: 8)
                                     FloatingHardwareCutoutView(
                                         audioInterface: iface,
                                         width: 148,
                                         height: 68,
-                                        shadowRadius: 7,
-                                        shadowY: 3
+                                        shadowTier: .gallery
                                     )
                                     .padding(6)
                                 }
                                 .frame(height: 80)
 
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(iface.shortName)
-                                        .font(.system(size: 11, weight: .semibold))
-                                        .foregroundColor(Theme.text0)
-                                        .lineLimit(1)
-                                    Text("\(iface.preampChannels) ch · \(iface.maxGainDb) dB")
-                                        .font(.system(size: 9.5, design: .monospaced))
-                                        .foregroundColor(Theme.text2)
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(iface.shortName)
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .foregroundColor(Theme.text0)
+                                            .lineLimit(1)
+                                        Text("\(iface.preampChannels) ch · \(iface.maxGainDb) dB")
+                                            .font(.system(size: 9.5, design: .monospaced))
+                                            .foregroundColor(Theme.text2)
+                                    }
+                                    Spacer()
+                                    if isActive {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .font(.system(size: 12))
+                                            .foregroundColor(Theme.accent)
+                                    }
                                 }
                             }
                             .padding(8)
-                            .background(Theme.raisedSurface, in: shape)
-                            .overlay(shape.strokeBorder(isActive ? Theme.emerald : Theme.hairline, lineWidth: isActive ? 1.4 : 0.75))
+                            .background {
+                                shape.fill(Theme.raisedSurface)
+                                if isActive { shape.fill(Theme.accent.opacity(0.04)) }
+                            }
+                            .overlay(shape.strokeBorder(isActive ? Theme.accent.opacity(0.85) : Theme.hairline, lineWidth: isActive ? 1.5 : 0.75))
                         }
                         .buttonStyle(.plain)
                     }
@@ -256,7 +307,7 @@ public struct InterfacePickerPopover: View {
     }
 }
 
-/// 20-Mic Studio Gallery Picker Sheet with Transparent Cutouts on Dark Radial Cards & Auto-Detection Banner.
+/// 20-Mic Studio Gallery Picker Sheet with Transparent Cutouts on Lifted Graphite Cards.
 public struct MicPickerSheet: View {
     @ObservedObject var state: AppState
     let channelID: String
@@ -320,10 +371,10 @@ public struct MicPickerSheet: View {
                     .font(Theme.mono10)
                     .foregroundColor(Theme.text2)
                 Spacer()
-                Button("Done") { dismiss() }
-                    .buttonStyle(.borderedProminent)
-                    .tint(Theme.cyan)
-                    .controlSize(.small)
+                Button { dismiss() } label: {
+                    VoxPrimaryButtonLabel("Done")
+                }
+                .buttonStyle(.plain)
             }
 
             if let det = detection {
@@ -365,38 +416,38 @@ public struct MicPickerSheet: View {
         switch det {
         case .exactMic(let profile, let dev):
             HStack(spacing: 10) {
-                FloatingHardwareCutoutView(mic: profile, size: 42, shadowRadius: 6, shadowY: 3)
+                FloatingHardwareCutoutView(mic: profile, size: 42, shadowTier: .thumbnail)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Detected \(profile.displayName)")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundColor(Theme.text0)
                     Text(dev)
                         .font(Theme.mono10)
-                        .foregroundColor(Theme.emerald)
+                        .foregroundColor(Theme.metadata)
                 }
                 Spacer()
-                Button("Apply Profile") {
+                Button {
                     state.selectMicrophoneProfile(profile, forChannelID: channelID, applyPreset: true)
                     dismiss()
+                } label: {
+                    VoxPrimaryButtonLabel("Apply Profile")
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(Theme.emerald)
-                .controlSize(.small)
+                .buttonStyle(.plain)
             }
             .padding(10)
-            .background(Theme.emerald.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.emerald.opacity(0.35), lineWidth: 0.75))
+            .background(Theme.raisedSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 0.75))
 
         case .xlrInterface(let ifaceID, let ifaceName, _, let dev, let suggested):
             HStack(spacing: 12) {
                 if let profile = InterfaceLibrary.profile(id: ifaceID) {
-                    FloatingHardwareCutoutView(audioInterface: profile, width: 64, height: 40, shadowRadius: 6, shadowY: 3)
+                    FloatingHardwareCutoutView(audioInterface: profile, width: 64, height: 40, shadowTier: .thumbnail)
                 } else {
                     Image(systemName: "cable.connector")
                         .font(.system(size: 16, weight: .semibold))
-                        .foregroundColor(Theme.cyan)
+                        .foregroundColor(Theme.text1)
                         .frame(width: 34, height: 34)
-                        .background(Theme.cyan.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Detected \(ifaceName) (\(dev))")
@@ -425,31 +476,18 @@ public struct MicPickerSheet: View {
 
         return VStack(alignment: .leading, spacing: 8) {
             ZStack {
-                StudioHardwareRadialBackdrop(
-                    cornerRadius: 10,
-                    accentGlow: isSelected ? Theme.emerald : (isRecommended ? Theme.cyan : Color.white)
-                )
+                StudioHardwareBackdrop(cornerRadius: 10)
 
-                FloatingHardwareCutoutView(mic: mic, size: 112, shadowRadius: 10, shadowY: 5)
+                FloatingHardwareCutoutView(mic: mic, size: 112, shadowTier: .gallery)
                     .padding(.vertical, 6)
 
                 VStack {
                     HStack {
                         if isRecommended {
-                            Text("PAIRING")
-                                .font(.system(size: 8, weight: .bold, design: .monospaced))
-                                .foregroundColor(Theme.emerald)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 2)
-                                .background(Color.black.opacity(0.65), in: Capsule())
+                            VoxMetadataPill("PAIRING", fontSize: 8)
                         }
                         Spacer()
-                        Text(mic.connection.rawValue)
-                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
-                            .foregroundColor(mic.connection == .xlr ? Theme.amber : Theme.cyan)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 2)
-                            .background(Color.black.opacity(0.65), in: Capsule())
+                        VoxMetadataPill(mic.connection.rawValue, fontSize: 8)
                     }
                     Spacer()
                 }
@@ -459,10 +497,18 @@ public struct MicPickerSheet: View {
             .frame(height: 132)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(mic.displayName)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(Theme.text0)
-                    .lineLimit(1)
+                HStack {
+                    Text(mic.displayName)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(Theme.text0)
+                        .lineLimit(1)
+                    Spacer()
+                    if isSelected {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 13))
+                            .foregroundColor(Theme.accent)
+                    }
+                }
                 Text(mic.category.rawValue)
                     .font(Theme.mono10)
                     .foregroundColor(Theme.text2)
@@ -474,25 +520,29 @@ public struct MicPickerSheet: View {
             }
 
             HStack(spacing: 6) {
-                Button(isSelected ? "Active" : "Use + EQ") {
+                GalleryPrimaryActionButton(
+                    title: isSelected ? "Active" : "Use + EQ",
+                    isActive: isSelected
+                ) {
                     state.selectMicrophoneProfile(mic, forChannelID: channelID, applyPreset: true)
                     dismiss()
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(isSelected ? Theme.emerald : Theme.cyan)
-                .controlSize(.small)
 
-                Button("Icon") {
+                Button {
                     state.selectMicrophoneProfile(mic, forChannelID: channelID, applyPreset: false)
                     dismiss()
+                } label: {
+                    VoxSecondaryButtonLabel("Icon", compact: true)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                .buttonStyle(.plain)
                 .help("Assign microphone photo only without changing DSP settings")
             }
         }
         .padding(10)
-        .background(Theme.raisedSurface, in: shape)
-        .overlay(shape.strokeBorder(isSelected ? Theme.emerald : Theme.hairline, lineWidth: isSelected ? 1.5 : 0.75))
+        .background {
+            shape.fill(Theme.raisedSurface)
+            if isSelected { shape.fill(Theme.accent.opacity(0.04)) }
+        }
+        .overlay(shape.strokeBorder(isSelected ? Theme.accent.opacity(0.85) : Theme.hairline, lineWidth: isSelected ? 1.5 : 0.75))
     }
 }

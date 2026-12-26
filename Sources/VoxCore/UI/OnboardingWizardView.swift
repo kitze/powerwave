@@ -4,6 +4,7 @@ private final class OnboardingUIState: ObservableObject {
     @Published var micQuery: String = ""
     @Published var micFilter: String = "ALL"
     @Published var driverActionMessage: String? = nil
+    @Published var driverActionFailed: Bool = false
     @Published var isInstallingDriver: Bool = false
 }
 
@@ -15,9 +16,9 @@ private struct OnboardingLiveCheckMeter: View {
         let m = meters.channelMeters[channelID] ?? MeterData()
         let peak = max(m.inputPeakL, m.inputPeakR)
         let status: (label: String, color: Color) = {
-            if peak > -1.0 { return ("Too hot — lower gain", Theme.coral) }
-            if peak > -28.0 { return ("Clean signal", Theme.emerald) }
-            if peak > -48.0 { return ("Speaking quietly", Theme.amber) }
+            if peak > -1.0 { return ("Too hot — lower gain", Theme.danger) }
+            if peak > -28.0 { return ("Clean signal", Theme.signal) }
+            if peak > -48.0 { return ("Speaking quietly", Theme.warning) }
             return ("Listening… say check 1–2", Theme.text2)
         }()
 
@@ -38,7 +39,7 @@ private struct OnboardingLiveCheckMeter: View {
                     .monospacedDigit()
                 Text(m.lufs <= -69 ? "-- LUFS" : String(format: "%.1f LUFS", m.lufs))
                     .font(Theme.mono10)
-                    .foregroundColor(Theme.cyan)
+                    .foregroundColor(Theme.text1)
                     .monospacedDigit()
             }
 
@@ -136,7 +137,7 @@ public struct OnboardingWizardView: View {
             HStack(spacing: 7) {
                 Image(systemName: "waveform.circle.fill")
                     .font(.system(size: 16, weight: .semibold))
-                    .foregroundColor(Theme.cyan)
+                    .foregroundColor(Theme.accent)
                 Text("Hardware Setup")
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundColor(Theme.text0)
@@ -179,13 +180,13 @@ public struct OnboardingWizardView: View {
                 if done {
                     Image(systemName: "checkmark.circle.fill")
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(Theme.emerald)
+                        .foregroundColor(Theme.silver)
                 } else {
                     Text("\(number)")
                         .font(.system(size: 10, weight: .bold, design: .monospaced))
                         .foregroundColor(active ? Theme.windowBg : Theme.text2)
                         .frame(width: 16, height: 16)
-                        .background(active ? Theme.cyan : Theme.controlSurface, in: Circle())
+                        .background(active ? Theme.accent : Theme.controlSurface, in: Circle())
                 }
                 Text(title)
                     .font(.system(size: 11, weight: active ? .semibold : .medium))
@@ -204,18 +205,30 @@ public struct OnboardingWizardView: View {
                 Button {
                     withAnimation(.easeInOut(duration: 0.16)) { state.onboardingStep -= 1 }
                 } label: {
-                    Label("Back", systemImage: "chevron.left")
+                    HStack(spacing: 4) {
+                        Image(systemName: "chevron.left").font(.system(size: 10, weight: .semibold))
+                        Text("Back").font(.system(size: 11.5, weight: .medium))
+                    }
+                    .foregroundColor(Theme.text0)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 5.5)
+                    .background(Theme.controlSurface, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.regular)
+                .buttonStyle(.plain)
             } else {
                 Button {
                     state.refreshDevices()
                 } label: {
-                    Label("Rescan", systemImage: "arrow.clockwise")
+                    HStack(spacing: 5) {
+                        Image(systemName: "arrow.clockwise").font(.system(size: 10, weight: .semibold))
+                        Text("Rescan").font(.system(size: 11.5, weight: .medium))
+                    }
+                    .foregroundColor(Theme.text0)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 5.5)
+                    .background(Theme.controlSurface, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.regular)
+                .buttonStyle(.plain)
                 .help("Re-scan CoreAudio inputs and outputs")
             }
 
@@ -225,24 +238,18 @@ public struct OnboardingWizardView: View {
                 Button {
                     withAnimation(.easeInOut(duration: 0.16)) { state.onboardingStep += 1 }
                 } label: {
-                    Text(state.onboardingStep == 1 ? "Continue" : "Next: Mic Check")
-                        .padding(.horizontal, 8)
+                    VoxPrimaryButtonLabel(state.onboardingStep == 1 ? "Continue" : "Next: Mic Check")
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(Theme.cyan)
-                .controlSize(.regular)
+                .buttonStyle(.plain)
             } else {
                 Button {
                     state.completeOnboarding()
                     state.selectedWorkspaceTab = .studio
                     dismiss()
                 } label: {
-                    Text("Start Mixing")
-                        .padding(.horizontal, 12)
+                    VoxPrimaryButtonLabel("Start Mixing")
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(Theme.emerald)
-                .controlSize(.regular)
+                .buttonStyle(.plain)
             }
         }
     }
@@ -252,15 +259,12 @@ public struct OnboardingWizardView: View {
     private var stepOneDetectRig: some View {
         VStack(spacing: 16) {
             ZStack {
-                StudioHardwareRadialBackdrop(
-                    cornerRadius: 18,
-                    accentGlow: (isExactUSBMic || activeInterfaceProfile != nil) ? Theme.emerald : Theme.cyan
-                )
+                StudioHardwareBackdrop(cornerRadius: 18)
                 HStack(spacing: 26) {
                     if isExactUSBMic, let mic = activeMicProfile {
-                        FloatingHardwareCutoutView(mic: mic, size: 170, shadowRadius: 16, shadowY: 8)
+                        FloatingHardwareCutoutView(mic: mic, size: 170, shadowTier: .hero)
                         VStack(alignment: .leading, spacing: 8) {
-                            badgePill("USB Mic Auto-Detected", color: Theme.emerald)
+                            VoxMetadataPill("USB Mic Auto-Detected", fontSize: 9.5)
                             Text(mic.displayName)
                                 .font(.system(size: 24, weight: .bold))
                                 .foregroundColor(Theme.text0)
@@ -270,18 +274,21 @@ public struct OnboardingWizardView: View {
                                 .fixedSize(horizontal: false, vertical: true)
                             Text("Recommended EQ, gate & compression preset ready.")
                                 .font(Theme.mono10)
-                                .foregroundColor(Theme.cyan)
+                                .foregroundColor(Theme.text1)
                         }
                     } else if let iface = activeInterfaceProfile {
-                        FloatingHardwareCutoutView(audioInterface: iface, width: 224, height: 146, shadowRadius: 16, shadowY: 8)
+                        FloatingHardwareCutoutView(audioInterface: iface, width: 224, height: 146, shadowTier: .hero)
                         VStack(alignment: .leading, spacing: 8) {
-                            badgePill(detection?.interfaceProfile?.id == iface.id ? "Interface Detected" : "Selected Interface", color: Theme.emerald)
+                            VoxMetadataPill(
+                                detection?.interfaceProfile?.id == iface.id ? "Interface Detected" : "Selected Interface",
+                                fontSize: 9.5
+                            )
                             Text(iface.displayName)
                                 .font(.system(size: 22, weight: .bold))
                                 .foregroundColor(Theme.text0)
                             Text("\(iface.preampChannels) preamp\(iface.preampChannels == 1 ? "" : "s") · \(iface.maxGainDb) dB max gain · \(iface.category.rawValue)")
                                 .font(Theme.mono10)
-                                .foregroundColor(Theme.cyan)
+                                .foregroundColor(Theme.text1)
                             Text(iface.tagline)
                                 .font(.system(size: 12))
                                 .foregroundColor(Theme.text1)
@@ -291,9 +298,9 @@ public struct OnboardingWizardView: View {
                                 .foregroundColor(Theme.text2)
                         }
                     } else {
-                        FloatingHardwareCutoutView(mic: activeMicProfile, size: 150, shadowRadius: 14, shadowY: 7)
+                        FloatingHardwareCutoutView(mic: activeMicProfile, size: 150, shadowTier: .hero)
                         VStack(alignment: .leading, spacing: 8) {
-                            badgePill("Standard Input", color: Theme.amber)
+                            VoxMetadataPill("Standard Input", fontSize: 9.5)
                             Text(primaryMic?.name ?? "Select Input")
                                 .font(.system(size: 22, weight: .bold))
                                 .foregroundColor(Theme.text0)
@@ -383,6 +390,7 @@ public struct OnboardingWizardView: View {
                     HStack(spacing: 8) {
                         ForEach(InterfaceLibrary.all) { iface in
                             let selected = activeInterfaceProfile?.id == iface.id
+                            let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
                             Button {
                                 if let micID = primaryMic?.id {
                                     state.selectInterfaceProfile(iface, forChannelID: micID)
@@ -390,8 +398,8 @@ public struct OnboardingWizardView: View {
                             } label: {
                                 VStack(spacing: 4) {
                                     ZStack {
-                                        StudioHardwareRadialBackdrop(cornerRadius: 8, accentGlow: selected ? Theme.emerald : Theme.cyan)
-                                        FloatingHardwareCutoutView(audioInterface: iface, width: 92, height: 48, shadowRadius: 5, shadowY: 2)
+                                        StudioHardwareBackdrop(cornerRadius: 8)
+                                        FloatingHardwareCutoutView(audioInterface: iface, width: 92, height: 48, shadowTier: .gallery)
                                             .padding(4)
                                     }
                                     .frame(width: 108, height: 60)
@@ -401,8 +409,11 @@ public struct OnboardingWizardView: View {
                                         .lineLimit(1)
                                 }
                                 .padding(6)
-                                .background(Theme.raisedSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(selected ? Theme.emerald : Theme.hairline, lineWidth: selected ? 1.4 : 0.75))
+                                .background {
+                                    shape.fill(Theme.raisedSurface)
+                                    if selected { shape.fill(Theme.accent.opacity(0.04)) }
+                                }
+                                .overlay(shape.strokeBorder(selected ? Theme.accent.opacity(0.85) : Theme.hairline, lineWidth: selected ? 1.5 : 0.75))
                             }
                             .buttonStyle(.plain)
                         }
@@ -448,22 +459,22 @@ public struct OnboardingWizardView: View {
             // Live Rig Pairing Strip
             HStack(spacing: 16) {
                 HStack(spacing: 10) {
-                    FloatingHardwareCutoutView(mic: activeMicProfile, size: 54, shadowRadius: 8, shadowY: 4)
+                    FloatingHardwareCutoutView(mic: activeMicProfile, size: 54, shadowTier: .thumbnail)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(activeMicProfile?.displayName ?? "Select Microphone")
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundColor(Theme.text0)
                         Text(isExactUSBMic ? "Auto-matched USB preset active" : "Preset: \(state.activePresetName)")
                             .font(Theme.mono10)
-                            .foregroundColor(Theme.cyan)
+                            .foregroundColor(Theme.text1)
                     }
                 }
                 if let iface = activeInterfaceProfile {
                     Image(systemName: "arrow.right")
                         .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(Theme.text2)
+                        .foregroundColor(Theme.text1)
                     HStack(spacing: 10) {
-                        FloatingHardwareCutoutView(audioInterface: iface, width: 78, height: 48, shadowRadius: 7, shadowY: 3)
+                        FloatingHardwareCutoutView(audioInterface: iface, width: 78, height: 48, shadowTier: .thumbnail)
                         Text(iface.shortName)
                             .font(.system(size: 12, weight: .medium))
                             .foregroundColor(Theme.text1)
@@ -471,7 +482,7 @@ public struct OnboardingWizardView: View {
                 }
                 Spacer()
                 if isExactUSBMic {
-                    badgePill("USB Matched", color: Theme.emerald)
+                    VoxMetadataPill("USB Matched", fontSize: 9)
                 }
             }
             .padding(.horizontal, 14)
@@ -513,29 +524,16 @@ public struct OnboardingWizardView: View {
                         } label: {
                             VStack(alignment: .leading, spacing: 6) {
                                 ZStack {
-                                    StudioHardwareRadialBackdrop(
-                                        cornerRadius: 9,
-                                        accentGlow: isSelected ? Theme.emerald : (isRec ? Theme.cyan : Color.white)
-                                    )
-                                    FloatingHardwareCutoutView(mic: mic, size: 96, shadowRadius: 8, shadowY: 4)
+                                    StudioHardwareBackdrop(cornerRadius: 9)
+                                    FloatingHardwareCutoutView(mic: mic, size: 96, shadowTier: .gallery)
                                         .padding(6)
                                     VStack {
                                         HStack {
                                             if isRec {
-                                                Text("RECOMMENDED")
-                                                    .font(.system(size: 7.5, weight: .bold, design: .monospaced))
-                                                    .foregroundColor(Theme.emerald)
-                                                    .padding(.horizontal, 5)
-                                                    .padding(.vertical, 1.5)
-                                                    .background(Color.black.opacity(0.65), in: Capsule())
+                                                VoxMetadataPill("RECOMMENDED", fontSize: 7.5)
                                             }
                                             Spacer()
-                                            Text(mic.connection.rawValue)
-                                                .font(.system(size: 8, weight: .bold, design: .monospaced))
-                                                .foregroundColor(mic.connection == .xlr ? Theme.amber : Theme.cyan)
-                                                .padding(.horizontal, 5)
-                                                .padding(.vertical, 1.5)
-                                                .background(Color.black.opacity(0.65), in: Capsule())
+                                            VoxMetadataPill(mic.connection.rawValue, fontSize: 8)
                                         }
                                         Spacer()
                                     }
@@ -557,13 +555,16 @@ public struct OnboardingWizardView: View {
                                     if isSelected {
                                         Image(systemName: "checkmark.circle.fill")
                                             .font(.system(size: 14))
-                                            .foregroundColor(Theme.emerald)
+                                            .foregroundColor(Theme.accent)
                                     }
                                 }
                             }
                             .padding(8)
-                            .background(Theme.raisedSurface, in: shape)
-                            .overlay(shape.strokeBorder(isSelected ? Theme.emerald : Theme.hairline, lineWidth: isSelected ? 1.5 : 0.75))
+                            .background {
+                                shape.fill(Theme.raisedSurface)
+                                if isSelected { shape.fill(Theme.accent.opacity(0.04)) }
+                            }
+                            .overlay(shape.strokeBorder(isSelected ? Theme.accent.opacity(0.85) : Theme.hairline, lineWidth: isSelected ? 1.5 : 0.75))
                         }
                         .buttonStyle(.plain)
                     }
@@ -579,11 +580,11 @@ public struct OnboardingWizardView: View {
         VStack(spacing: 14) {
             // Big Floating Chain Hero
             ZStack {
-                StudioHardwareRadialBackdrop(cornerRadius: 16, accentGlow: Theme.cyan)
+                StudioHardwareBackdrop(cornerRadius: 16)
                 HStack(spacing: 24) {
                     Spacer()
                     VStack(spacing: 6) {
-                        FloatingHardwareCutoutView(mic: activeMicProfile, size: 112, shadowRadius: 14, shadowY: 6)
+                        FloatingHardwareCutoutView(mic: activeMicProfile, size: 112, shadowTier: .hero)
                             .frame(height: 112)
                         Text(activeMicProfile?.displayName ?? (primaryMic?.name ?? "Microphone"))
                             .font(.system(size: 12, weight: .semibold))
@@ -592,10 +593,10 @@ public struct OnboardingWizardView: View {
                     if let iface = activeInterfaceProfile {
                         Image(systemName: "arrow.right")
                             .font(.system(size: 16, weight: .semibold))
-                            .foregroundColor(Theme.cyan.opacity(0.75))
+                            .foregroundColor(Theme.text1)
                             .padding(.bottom, 22)
                         VStack(spacing: 6) {
-                            FloatingHardwareCutoutView(audioInterface: iface, width: 158, height: 100, shadowRadius: 14, shadowY: 6)
+                            FloatingHardwareCutoutView(audioInterface: iface, width: 158, height: 100, shadowTier: .hero)
                                 .frame(height: 112)
                             Text(iface.shortName)
                                 .font(.system(size: 12, weight: .semibold))
@@ -631,7 +632,7 @@ public struct OnboardingWizardView: View {
                                 if !editing { state.channelDidMutate(state.channels[micIdx]) }
                             }
                         )
-                        .tint(Theme.cyan)
+                        .tint(Theme.accent)
                         Text(String(format: "%+.1f dB", state.channels[micIdx].dsp.inputGainDb))
                             .font(Theme.mono11)
                             .foregroundColor(Theme.text0)
@@ -645,9 +646,9 @@ public struct OnboardingWizardView: View {
 
                 // Voice Isolation Quick Toggle
                 HStack(spacing: 12) {
-                    ProAudioGlyph(kind: .isolation, color: Theme.violet, size: 18)
+                    ProAudioGlyph(kind: .isolation, color: Theme.text1, size: 18)
                         .frame(width: 32, height: 32)
-                        .background(Theme.violet.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Apple Voice Isolation")
                             .font(.system(size: 12, weight: .semibold))
@@ -666,7 +667,7 @@ public struct OnboardingWizardView: View {
                     ))
                     .labelsHidden()
                     .toggleStyle(.switch)
-                    .tint(Theme.violet)
+                    .tint(Theme.accent)
                 }
                 .padding(12)
                 .background(Theme.raisedSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -676,9 +677,9 @@ public struct OnboardingWizardView: View {
             // HAL Virtual Driver Ready Card
             let driverOK = !state.driverStatus.needsAttention
             HStack(spacing: 12) {
-                Image(systemName: driverOK ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
+                Image(systemName: driverOK ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                     .font(.system(size: 18, weight: .semibold))
-                    .foregroundColor(driverOK ? Theme.emerald : Color(hex: 0xFF453A))
+                    .foregroundColor(driverOK ? Theme.text1 : Theme.warning)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(driverOK ? "Virtual Audio Driver Ready" : "Virtual Audio Driver Needed")
                         .font(.system(size: 12, weight: .semibold))
@@ -687,42 +688,47 @@ public struct OnboardingWizardView: View {
                         ? "VoxCore MicFX & VoxCore Stream are live in CoreAudio."
                         : "Install VoxCoreAudio.driver to route processed mic & app mixes to OBS, Zoom, or Castroom."))
                         .font(.system(size: 10.5))
-                        .foregroundColor(driverOK ? Theme.text2 : Theme.amber)
+                        .foregroundColor(ui.driverActionFailed ? Theme.danger : Theme.text1)
                         .lineLimit(2)
                 }
                 Spacer()
                 if !driverOK {
-                    Button(ui.isInstallingDriver ? "Installing…" : (state.driverStatus.needsUpdate ? "Update Driver" : "Install Driver")) {
+                    Button {
                         ui.isInstallingDriver = true
                         let res = DriverInstaller.installDriverPrivileged()
                         ui.isInstallingDriver = false
                         ui.driverActionMessage = res.message
+                        ui.driverActionFailed = !res.ok
                         if res.ok {
                             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                                 state.refreshDevicesAndReconnect()
                             }
                         }
+                    } label: {
+                        VoxSecondaryButtonLabel(
+                            ui.isInstallingDriver ? "Installing…" : (state.driverStatus.needsUpdate ? "Update Driver" : "Install Driver"),
+                            compact: true
+                        )
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(Color(hex: 0xFF453A))
-                    .controlSize(.small)
+                    .buttonStyle(.plain)
                     .disabled(ui.isInstallingDriver)
                 } else {
-                    badgePill("LIVE", color: Theme.emerald)
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(Theme.signal)
+                            .frame(width: 5, height: 5)
+                        Text("LIVE")
+                            .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                            .foregroundColor(Theme.metadata)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color.white.opacity(0.06), in: Capsule())
                 }
             }
             .padding(12)
             .background(Theme.raisedSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(driverOK ? Theme.emerald.opacity(0.32) : Color(hex: 0xFF453A).opacity(0.35), lineWidth: 0.75))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(driverOK ? Theme.hairline : Theme.warning.opacity(0.28), lineWidth: 0.75))
         }
-    }
-
-    private func badgePill(_ text: String, color: Color) -> some View {
-        Text(text)
-            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-            .foregroundColor(color)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(color.opacity(0.14), in: Capsule())
     }
 }

@@ -52,12 +52,12 @@ private struct LiveFFTCanvas: View {
                 let ghostPath = smoothLine(values: paddedPeaks)
                 ctx.stroke(
                     ghostPath,
-                    with: .color(Theme.cyan.opacity(0.30)),
+                    with: .color(Theme.silver.opacity(0.28)),
                     style: StrokeStyle(lineWidth: 1.0, lineCap: .round, lineJoin: .round)
                 )
             }
 
-            // Main smooth live spectrum fill + luminous top contour
+            // Main smooth live spectrum fill + silver contour
             let linePath = smoothLine(values: spectrumDb)
             var fillPath = linePath
             fillPath.addLine(to: CGPoint(x: sz.width, y: sz.height))
@@ -68,9 +68,8 @@ private struct LiveFFTCanvas: View {
                 fillPath,
                 with: .linearGradient(
                     Gradient(stops: [
-                        .init(color: Theme.cyan.opacity(0.36), location: 0.0),
-                        .init(color: Theme.cyan.opacity(0.12), location: 0.55),
-                        .init(color: Theme.cyan.opacity(0.01), location: 1.0)
+                        .init(color: Theme.silver.opacity(0.18), location: 0.0),
+                        .init(color: Theme.silver.opacity(0.02), location: 1.0)
                     ]),
                     startPoint: CGPoint(x: 0, y: 0),
                     endPoint: CGPoint(x: 0, y: sz.height)
@@ -78,8 +77,8 @@ private struct LiveFFTCanvas: View {
             )
             ctx.stroke(
                 linePath,
-                with: .color(Theme.cyan.opacity(0.78)),
-                style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round)
+                with: .color(Theme.silver.opacity(0.55)),
+                style: StrokeStyle(lineWidth: 1.4, lineCap: .round, lineJoin: .round)
             )
         }
         .onChange(of: spectrumDb) { _, next in
@@ -118,7 +117,6 @@ public struct SpectrumEQView: View {
     private let minGainDb: Float = -18.0
     private let maxGainDb: Float = 18.0
 
-    private let bandColors: [Color] = [Theme.cyan, Theme.amber, Theme.emerald, Theme.violet]
     private let gridFreqs: [Float] = [50, 100, 200, 500, 1000, 2000, 5000, 10000]
 
     public init(
@@ -219,10 +217,10 @@ public struct SpectrumEQView: View {
                         fillCurve.addLine(to: CGPoint(x: sz.width, y: zeroY))
                         fillCurve.closeSubpath()
 
-                        ctx.fill(fillCurve, with: .color(Theme.cyan.opacity(dsp.bypassAll ? 0.03 : 0.10)))
+                        ctx.fill(fillCurve, with: .color(Theme.accent.opacity(dsp.bypassAll ? 0.03 : 0.08)))
                         ctx.stroke(
                             curve,
-                            with: .color(dsp.bypassAll ? Theme.text2 : Theme.cyan),
+                            with: .color(dsp.bypassAll ? Theme.text2 : Theme.accent),
                             style: StrokeStyle(lineWidth: 2.0, lineCap: .round, lineJoin: .round)
                         )
 
@@ -231,22 +229,26 @@ public struct SpectrumEQView: View {
                             var hp = Path()
                             hp.move(to: CGPoint(x: hx, y: 0))
                             hp.addLine(to: CGPoint(x: hx, y: sz.height))
-                            ctx.stroke(hp, with: .color(Theme.coral.opacity(0.6)), style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
+                            ctx.stroke(hp, with: .color(Theme.text1.opacity(0.55)), style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
                         }
                     }
 
                     ForEach(0..<min(4, dsp.eqBands.count), id: \.self) { idx in
                         let band = dsp.eqBands[idx]
-                        let color = bandColors[idx % bandColors.count]
                         let x = xForFreq(band.freqHz, width: size.width)
                         let y = yForGain(band.gainDb, height: size.height)
                         let isDragging = dragState.draggingBand == idx
 
                         ZStack {
                             Circle()
-                                .fill(band.enabled ? color : Theme.controlSurface)
+                                .fill(band.enabled ? (isDragging ? Color.white : Theme.accent) : Theme.controlSurface)
                                 .frame(width: isDragging ? 15 : 12, height: isDragging ? 15 : 12)
-                                .overlay(Circle().stroke(Color.white.opacity(0.9), lineWidth: 1.5))
+                                .overlay(
+                                    Circle().stroke(
+                                        band.enabled ? (isDragging ? Theme.accent : Theme.windowBg) : Theme.silver,
+                                        lineWidth: isDragging ? 2.0 : 1.5
+                                    )
+                                )
                         }
                         .frame(width: 28, height: 28)
                         .contentShape(Circle())
@@ -286,7 +288,7 @@ public struct SpectrumEQView: View {
                             ),
                             arrowEdge: .top
                         ) {
-                            bandEditorPopover(idx: idx, color: color)
+                            bandEditorPopover(idx: idx, color: Theme.accent)
                         }
                     }
 
@@ -299,7 +301,7 @@ public struct SpectrumEQView: View {
                             .padding(.horizontal, 8)
                             .padding(.vertical, 4)
                             .background(Theme.raisedSurface.opacity(0.95), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(bandColors[idx], lineWidth: 1))
+                            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Theme.accent.opacity(0.65), lineWidth: 1))
                             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                             .padding(10)
                     }

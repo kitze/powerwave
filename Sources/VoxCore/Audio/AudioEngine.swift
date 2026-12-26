@@ -789,7 +789,8 @@ public final class VoxAudioEngine {
         let model = channelModel ?? rt?.model
         let mode = model?.monitorTapMode ?? .dspOnly
         let sr = rt?.activeSampleRate ?? sampleRate
-        let bf = rt?.activeBufferFrames ?? bufferFramesOverride ?? bufferFrames
+        let rtBF = rt?.activeBufferFrames ?? 0
+        let bf = rtBF > 0 ? rtBF : (bufferFramesOverride ?? bufferFrames)
         let roundTripMs = (Double(bf) / max(8000.0, sr)) * 1000.0 * 2.0
         let dspEnabled = !(model?.dsp.bypassAll ?? true)
         let limEnabled = (model?.dsp.limiterEnabled ?? false) && dspEnabled

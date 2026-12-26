@@ -50,7 +50,7 @@ public struct AppIconStackView: View {
     let fallbackSymbol: String
     let accent: Color
 
-    public init(apps: [TappedApp], size: CGFloat = 20, fallbackSymbol: String = "app.badge.fill", accent: Color = Theme.cyan) {
+    public init(apps: [TappedApp], size: CGFloat = 20, fallbackSymbol: String = "app.badge.fill", accent: Color = Theme.text1) {
         self.apps = apps
         self.size = size
         self.fallbackSymbol = fallbackSymbol
@@ -104,10 +104,10 @@ public struct AppIconStackView: View {
         } else {
             ZStack {
                 RoundedRectangle(cornerRadius: diameter * 0.22, style: .continuous)
-                    .fill(accent.opacity(0.18))
+                    .fill(Color.white.opacity(0.06))
                 Image(systemName: fallbackSymbol)
                     .font(.system(size: diameter * 0.52, weight: .semibold))
-                    .foregroundColor(accent)
+                    .foregroundColor(Theme.text1)
             }
             .frame(width: diameter, height: diameter)
         }

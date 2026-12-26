@@ -55,10 +55,10 @@ public struct SettingsSheet: View {
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundColor(Theme.text0)
                 Spacer()
-                Button("Done") { dismiss() }
-                    .buttonStyle(.borderedProminent)
-                    .tint(Theme.cyan)
-                    .controlSize(.small)
+                Button { dismiss() } label: {
+                    VoxPrimaryButtonLabel("Done")
+                }
+                .buttonStyle(.plain)
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 14)
@@ -108,14 +108,14 @@ public struct SettingsSheet: View {
                     LabeledContent("VoxCoreAudio.driver") {
                         HStack(spacing: 8) {
                             if state.driverStatus.needsAttention {
-                                Circle()
-                                    .fill(Color(hex: 0xFF453A))
-                                    .frame(width: 7, height: 7)
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(Theme.warning)
                             }
                             Text(driverVersionLine)
                                 .font(Theme.mono11)
-                                .foregroundColor(driverIsUpToDate ? Theme.emerald : Color(hex: 0xFF453A))
-                            Button(driverActionTitle) {
+                                .foregroundColor(Theme.text1)
+                            Button {
                                 let res = DriverInstaller.installDriverPrivileged()
                                 ui.driverStatusMessage = res.message
                                 if res.ok {
@@ -127,15 +127,19 @@ public struct SettingsSheet: View {
                                         state.startEngine(forceRestart: false)
                                     }
                                 }
+                            } label: {
+                                if driverIsUpToDate {
+                                    VoxSecondaryButtonLabel(driverActionTitle, compact: true)
+                                } else {
+                                    VoxPrimaryButtonLabel(driverActionTitle)
+                                }
                             }
-                            .buttonStyle(.borderedProminent)
-                            .tint(driverIsUpToDate ? Theme.controlSurface : Color(hex: 0xFF453A))
-                            .controlSize(.small)
+                            .buttonStyle(.plain)
 
                             if DriverInstaller.isDriverInstalledOnDisk {
                                 Button("Uninstall") { ui.showUninstallConfirm = true }
                                     .buttonStyle(.bordered)
-                                    .tint(Theme.coral)
+                                    .tint(Theme.danger)
                                     .controlSize(.small)
                             }
                         }
@@ -143,7 +147,7 @@ public struct SettingsSheet: View {
                     if let msg = ui.driverStatusMessage {
                         Text(msg)
                             .font(Theme.mono10)
-                            .foregroundColor(Theme.cyan)
+                            .foregroundColor(Theme.text1)
                     }
                 } header: {
                     HStack(spacing: 6) {
@@ -151,15 +155,15 @@ public struct SettingsSheet: View {
                         if state.driverStatus.needsAttention {
                             HStack(spacing: 4) {
                                 Circle()
-                                    .fill(Color(hex: 0xFF453A))
-                                    .frame(width: 6, height: 6)
+                                    .fill(Theme.warning)
+                                    .frame(width: 5, height: 5)
                                 Text(driverBadgeText)
-                                    .font(.system(size: 9, weight: .bold, design: .monospaced))
-                                    .foregroundColor(Color(hex: 0xFF453A))
+                                    .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                                    .foregroundColor(Theme.warning)
                             }
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
-                            .background(Color(hex: 0xFF453A).opacity(0.14), in: Capsule())
+                            .background(Theme.warning.opacity(0.12), in: Capsule())
                         }
                     }
                 }
@@ -168,7 +172,7 @@ public struct SettingsSheet: View {
                     LabeledContent("MCP Endpoint") {
                         Text("127.0.0.1:\(String(state.apiPort))/mcp · Bearer · \(VoxCoreMCPServer.toolCount) tools")
                             .font(Theme.mono10)
-                            .foregroundColor(Theme.cyan)
+                            .foregroundColor(Theme.text1)
                     }
                     LabeledContent("Token File") {
                         Text(state.mcpTokenURL.path)
@@ -227,7 +231,7 @@ public struct SettingsSheet: View {
                             if let msg = ui.devImportMessage {
                                 Text(msg)
                                     .font(Theme.mono10)
-                                    .foregroundColor(Theme.emerald)
+                                    .foregroundColor(Theme.text1)
                             }
                             Spacer()
                             Button("Import Stable Config") {

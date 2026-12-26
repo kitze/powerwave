@@ -1833,7 +1833,7 @@ private struct LiveXRunRow: View {
         LabeledContent("XRuns") {
             Text("\(meters.xrunCount)")
                 .font(Theme.mono11)
-                .foregroundColor(meters.xrunCount > 0 ? Theme.amber : Theme.emerald)
+                .foregroundColor(meters.xrunCount > 0 ? Theme.warning : Theme.text1)
                 .monospacedDigit()
         }
     }
@@ -1932,17 +1932,12 @@ public struct MainConsoleView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "waveform.circle.fill")
                         .font(.system(size: 16, weight: .semibold))
-                        .foregroundColor(Theme.cyan)
+                        .foregroundColor(Theme.accent)
                     Text("VoxCore")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundColor(Theme.text0)
                     if VoxCoreStorage.isDevBuild {
-                        Text("DEV")
-                            .font(.system(size: 9, weight: .bold, design: .monospaced))
-                            .foregroundColor(Theme.amber)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1.5)
-                            .background(Theme.amber.opacity(0.16), in: Capsule())
+                        VoxMetadataPill("DEV", fontSize: 9)
                     }
                 }
                 .padding(.leading, 84)
@@ -1950,14 +1945,13 @@ public struct MainConsoleView: View {
                 Spacer()
 
                 HStack(spacing: 8) {
-                    let hasEngineWarning = state.driverStatus.needsAttention || !state.channelErrors.isEmpty
                     Button {
                         showDiagnosticsPopover.toggle()
                     } label: {
                         HStack(spacing: 6) {
-                            if hasEngineWarning {
+                            if !state.channelErrors.isEmpty {
                                 Circle()
-                                    .fill(Theme.amber)
+                                    .fill(Theme.warning)
                                     .frame(width: 6, height: 6)
                             }
                             Text("\(formattedSampleRate) · \(String(format: "%.1f ms", state.latencyMs))")
@@ -1986,7 +1980,7 @@ public struct MainConsoleView: View {
                             .overlay(alignment: .topTrailing) {
                                 if state.driverStatus.needsAttention {
                                     Circle()
-                                        .fill(Color(hex: 0xFF453A))
+                                        .fill(Theme.warning)
                                         .frame(width: 7, height: 7)
                                         .overlay(
                                             Circle()
@@ -2050,7 +2044,7 @@ public struct MainConsoleView: View {
             LabeledContent("HAL Driver") {
                 Text(state.driverStatus.needsUpdate ? "Update Available" : (state.driverLoaded ? "Live" : "Not Installed"))
                     .font(Theme.mono11)
-                    .foregroundColor((state.driverLoaded && !state.driverStatus.needsUpdate) ? Theme.emerald : Theme.amber)
+                    .foregroundColor((state.driverLoaded && !state.driverStatus.needsUpdate) ? Theme.text1 : Theme.warning)
             }
             LabeledContent("Freedeck WS") {
                 Text("\(state.wsClientsCount) connected")
@@ -2152,7 +2146,7 @@ public struct MainConsoleView: View {
                 title: "Monitor",
                 subtitle: monName,
                 icon: "headphones",
-                accent: Theme.cyan,
+                accent: Theme.accent,
                 active: state.engine.isMonitorRunning,
                 bus: .monitor,
                 volume: $state.monitorMasterVolume,
@@ -2170,7 +2164,7 @@ public struct MainConsoleView: View {
                 title: "Stream",
                 subtitle: state.driverLoaded ? "VoxCore Stream" : "Driver Offline",
                 icon: "dot.radiowaves.left.and.right",
-                accent: Theme.violet,
+                accent: Theme.metadata,
                 active: state.driverLoaded,
                 bus: .stream,
                 volume: $state.streamMasterVolume,
@@ -2185,7 +2179,7 @@ public struct MainConsoleView: View {
                 title: "MicFX",
                 subtitle: state.driverLoaded ? "VoxCore MicFX" : "Driver Offline",
                 icon: "waveform.badge.mic",
-                accent: Theme.emerald,
+                accent: Theme.text1,
                 active: state.driverLoaded,
                 bus: .micFX,
                 volume: $state.micFXMasterVolume,

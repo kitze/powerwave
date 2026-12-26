@@ -17,6 +17,20 @@ private struct ChannelLiveLED: View {
     }
 }
 
+private struct ChannelActivityDot: View {
+    @ObservedObject var meters: MeterBus
+    let channelID: String
+    let hasError: Bool
+
+    var body: some View {
+        let m = meters.channelMeters[channelID] ?? MeterData()
+        let activeAudio = max(m.inputPeakL, m.inputPeakR, m.outputPeakL, m.outputPeakR) > -55.0
+        Circle()
+            .fill(hasError ? Theme.warning : (activeAudio ? Theme.signal : Theme.text2.opacity(0.55)))
+            .frame(width: 5, height: 5)
+    }
+}
+
 private struct ChannelLiveLUFS: View {
     @ObservedObject var meters: MeterBus
     let channelID: String
@@ -72,7 +86,6 @@ public struct ChannelStripView: View {
     }
 
     public var body: some View {
-        let accent = Color(hexString: channel.accentHex)
         let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
 
         VStack(spacing: 8) {
@@ -87,7 +100,7 @@ public struct ChannelStripView: View {
                             apps: channel.kind.tappedApps,
                             size: 20,
                             fallbackSymbol: channel.sfSymbol,
-                            accent: accent
+                            accent: Theme.text1
                         )
                     }
                     Text(channel.name)
@@ -105,18 +118,16 @@ public struct ChannelStripView: View {
                         .help("Remove this channel from the mixer")
                     } else if errorMessage != nil {
                         Circle()
-                            .fill(Theme.amber)
+                            .fill(Theme.warning)
                             .frame(width: 6, height: 6)
                             .help(errorMessage ?? "Channel warning")
                     }
                 }
                 HStack(spacing: 4) {
-                    Circle()
-                        .fill(errorMessage == nil ? Theme.emerald : Theme.amber)
-                        .frame(width: 5, height: 5)
+                    ChannelActivityDot(meters: meters, channelID: channel.id, hasError: errorMessage != nil)
                     Text(sourceTag)
                         .font(.system(size: 10, weight: .regular))
-                        .foregroundColor(errorMessage == nil ? Theme.text2 : Theme.amber)
+                        .foregroundColor(errorMessage == nil ? Theme.text2 : Theme.warning)
                         .lineLimit(1)
                     Spacer()
                 }
@@ -130,7 +141,7 @@ public struct ChannelStripView: View {
             HStack(spacing: 0) {
                 Image(systemName: "headphones")
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(channel.mutedMonitor ? Theme.coral : Theme.cyan)
+                    .foregroundColor(channel.mutedMonitor ? Theme.danger : Theme.accent)
                     .frame(width: 44)
                     .help("Headphones (Monitor) level — only what you hear")
                 Button(action: {
@@ -139,10 +150,10 @@ public struct ChannelStripView: View {
                 }) {
                     Image(systemName: channel.linkMonitorStream ? "link" : "link.badge.plus")
                         .font(.system(size: 10, weight: .semibold))
-                        .foregroundColor(channel.linkMonitorStream ? Theme.cyan : Theme.text2)
+                        .foregroundColor(channel.linkMonitorStream ? Theme.accent : Theme.text2)
                         .frame(width: 24, height: 20)
                         .background(
-                            channel.linkMonitorStream ? Theme.cyan.opacity(0.14) : Color.clear,
+                            channel.linkMonitorStream ? Theme.accent.opacity(0.12) : Color.clear,
                             in: RoundedRectangle(cornerRadius: 5, style: .continuous)
                         )
                 }
@@ -152,7 +163,7 @@ public struct ChannelStripView: View {
 
                 Image(systemName: "dot.radiowaves.left.and.right")
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(channel.mutedStream ? Theme.coral : Theme.violet)
+                    .foregroundColor(channel.mutedStream ? Theme.danger : Theme.metadata)
                     .frame(width: 44)
                     .help("Stream output level — sent to VoxCore Stream for OBS / Castroom")
             }
@@ -167,7 +178,7 @@ public struct ChannelStripView: View {
                             onChange(true)
                         }
                     ),
-                    accent: channel.mutedMonitor ? Theme.text2 : Theme.cyan,
+                    accent: channel.mutedMonitor ? Theme.text2 : Theme.accent,
                     onEditingChanged: { editing in
                         if !editing { onChange(false) }
                     }
@@ -188,7 +199,7 @@ public struct ChannelStripView: View {
                             onChange(true)
                         }
                     ),
-                    accent: channel.mutedStream ? Theme.text2 : Theme.violet,
+                    accent: channel.mutedStream ? Theme.text2 : Theme.metadata,
                     onEditingChanged: { editing in
                         if !editing { onChange(false) }
                     }
@@ -227,10 +238,10 @@ public struct ChannelStripView: View {
                 }) {
                     Image(systemName: channel.mutedMonitor ? "speaker.slash.fill" : "headphones")
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(channel.mutedMonitor ? Theme.coral : Theme.cyan)
+                        .foregroundColor(channel.mutedMonitor ? Theme.danger : Theme.accent)
                         .frame(width: 39, height: 30)
                         .background(
-                            channel.mutedMonitor ? Theme.coral.opacity(0.18) : Theme.controlSurface,
+                            channel.mutedMonitor ? Theme.danger.opacity(0.16) : Theme.controlSurface,
                             in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                         )
                 }
@@ -246,7 +257,7 @@ public struct ChannelStripView: View {
                         .foregroundColor(channel.solo ? Theme.windowBg : Theme.text2)
                         .frame(width: 28, height: 30)
                         .background(
-                            channel.solo ? Theme.amber : Theme.controlSurface,
+                            channel.solo ? Theme.accent : Theme.controlSurface,
                             in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                         )
                 }
@@ -259,10 +270,10 @@ public struct ChannelStripView: View {
                 }) {
                     Image(systemName: channel.mutedStream ? "speaker.slash.fill" : "dot.radiowaves.left.and.right")
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(channel.mutedStream ? Theme.coral : Theme.violet)
+                        .foregroundColor(channel.mutedStream ? Theme.danger : Theme.metadata)
                         .frame(width: 39, height: 30)
                         .background(
-                            channel.mutedStream ? Theme.coral.opacity(0.18) : Theme.controlSurface,
+                            channel.mutedStream ? Theme.danger.opacity(0.16) : Theme.controlSurface,
                             in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                         )
                 }
@@ -301,7 +312,7 @@ public struct ChannelStripView: View {
                             Image(systemName: "chevron.down")
                                 .font(.system(size: 8, weight: .semibold))
                         }
-                        .foregroundColor(channel.monitorTapMode == .full ? Theme.amber : Theme.cyan)
+                        .foregroundColor(Theme.metadata)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3.5)
                         .background(Theme.controlSurface, in: Capsule())
@@ -322,7 +333,7 @@ public struct ChannelStripView: View {
                             Image(systemName: "chevron.down")
                                 .font(.system(size: 7.5, weight: .semibold))
                         }
-                        .foregroundColor(apps.count > 1 ? Theme.cyan : Theme.text2)
+                        .foregroundColor(Theme.metadata)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 3)
                         .background(Theme.controlSurface.opacity(0.75), in: Capsule())
@@ -348,7 +359,7 @@ public struct ChannelStripView: View {
                 } label: {
                     Image(systemName: "ellipsis")
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(channel.mutedMicFX ? Theme.coral : Theme.text1)
+                        .foregroundColor(channel.mutedMicFX ? Theme.danger : Theme.text1)
                         .frame(width: 24, height: 22)
                         .background(Theme.controlSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
@@ -365,11 +376,11 @@ public struct ChannelStripView: View {
         .background {
             shape.fill(Theme.raisedSurface)
             if isSelected {
-                shape.fill(accent.opacity(0.05))
+                shape.fill(Theme.accent.opacity(0.04))
             }
         }
         .overlay {
-            shape.strokeBorder(isSelected ? accent : Theme.hairline, lineWidth: isSelected ? 1.5 : 0.75)
+            shape.strokeBorder(isSelected ? Theme.accent.opacity(0.85) : Theme.hairline, lineWidth: isSelected ? 1.5 : 0.75)
         }
         .contentShape(shape)
     }
@@ -378,7 +389,7 @@ public struct ChannelStripView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Image(systemName: "waveform.badge.mic")
-                    .foregroundColor(Theme.emerald)
+                    .foregroundColor(Theme.text1)
                 Text("VoxCore MicFX Send")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundColor(Theme.text0)
@@ -389,7 +400,7 @@ public struct ChannelStripView: View {
                 } label: {
                     Image(systemName: channel.mutedMicFX ? "speaker.slash.fill" : "speaker.wave.2.fill")
                         .font(.system(size: 11))
-                        .foregroundColor(channel.mutedMicFX ? Theme.coral : Theme.emerald)
+                        .foregroundColor(channel.mutedMicFX ? Theme.danger : Theme.text1)
                 }
                 .buttonStyle(.plain)
                 .help(channel.mutedMicFX ? "Unmute send to VoxCore MicFX" : "Mute send to VoxCore MicFX")
@@ -407,7 +418,7 @@ public struct ChannelStripView: View {
                 range: 0...1.5,
                 unit: "",
                 decimals: 2,
-                accent: channel.mutedMicFX ? Theme.text2 : Theme.emerald,
+                accent: channel.mutedMicFX ? Theme.text2 : Theme.text1,
                 onCommit: { onChange(false) }
             )
 
@@ -665,7 +676,7 @@ public struct VerticalStudioFader: View {
                 // Active fill bar
                 let fillH = max(0, (h - 2) - thumbCenterY)
                 Capsule()
-                    .fill(accent.opacity(0.88))
+                    .fill(accent.opacity(0.80))
                     .frame(width: 6, height: fillH)
                     .position(x: w / 2, y: thumbCenterY + fillH * 0.5)
 
@@ -792,11 +803,11 @@ public struct MasterBusFooterCell: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 7) {
                 Circle()
-                    .fill(active ? accent : Theme.text2.opacity(0.4))
+                    .fill(active ? Theme.signal : Theme.text2.opacity(0.4))
                     .frame(width: 6, height: 6)
                 Image(systemName: icon)
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(muted ? Theme.coral : accent)
+                    .foregroundColor(muted ? Theme.danger : accent)
                 Text(title)
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundColor(Theme.text0)
