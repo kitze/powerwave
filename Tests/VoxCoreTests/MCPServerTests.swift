@@ -1,4 +1,5 @@
 import XCTest
+import Darwin
 @testable import VoxCoreCore
 
 @MainActor
@@ -181,5 +182,252 @@ final class MCPServerTests: XCTestCase {
         let updatedParam = try XCTUnwrap(setRes["parameter"] as? [String: Any])
         XCTAssertEqual(try XCTUnwrap(updatedParam["value"] as? Double), 64.0, accuracy: 0.2)
         iso.unload()
+    }
+
+    func testMCPTokenPersistenceAndPermissions() throws {
+        let tokenDir = tmpDir.appendingPathComponent("token-store", isDirectory: true)
+        let token1 = try VoxCoreStorage.loadOrCreateMCPToken(baseDir: tokenDir)
+        XCTAssertEqual(token1.count, 64)
+        let hexSet = CharacterSet(charactersIn: "0123456789abcdef")
+        XCTAssertTrue(token1.unicodeScalars.allSatisfy { hexSet.contains($0) })
+
+        let tokenURL = VoxCoreStorage.mcpTokenURL(baseDir: tokenDir)
+        let attrs1 = try FileManager.default.attributesOfItem(atPath: tokenURL.path)
+        let perms1 = (attrs1[.posixPermissions] as? NSNumber)?.intValue
+        XCTAssertEqual(perms1, 0o600)
+
+        let token2 = try VoxCoreStorage.loadOrCreateMCPToken(baseDir: tokenDir)
+        XCTAssertEqual(token2, token1)
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: tokenURL.path)
+        let token3 = try VoxCoreStorage.loadOrCreateMCPToken(baseDir: tokenDir)
+        XCTAssertEqual(token3, token1)
+        let attrs3 = try FileManager.default.attributesOfItem(atPath: tokenURL.path)
+        let perms3 = (attrs3[.posixPermissions] as? NSNumber)?.intValue
+        XCTAssertEqual(perms3, 0o600)
+    }
+
+    func testChunkedBodyDecoding() {
+        let chunked = Data("7;ext=1\r\n{\"jsonr\r\n11\r\npc\":\"2.0\",\"id\":1}\r\n0\r\n\r\n".utf8)
+        XCTAssertEqual(
+            ControlServer.decodeChunkedBody(chunked),
+            .complete(Data("{\"jsonrpc\":\"2.0\",\"id\":1}".utf8))
+        )
+
+        let withTrailer = Data("2\r\n{}\r\n0\r\nX-Test: 1\r\n\r\n".utf8)
+        XCTAssertEqual(ControlServer.decodeChunkedBody(withTrailer), .complete(Data("{}".utf8)))
+
+        let truncated = Data("5\r\n{\"a\":\r\n".utf8)
+        XCTAssertEqual(ControlServer.decodeChunkedBody(truncated), .incomplete)
+
+        let badHex = Data("zz\r\nhello\r\n0\r\n\r\n".utf8)
+        XCTAssertEqual(ControlServer.decodeChunkedBody(badHex), .invalid)
+    }
+
+    func testControlServerMCPBearerAuthAndStreamableHTTP() async throws {
+        let token = state.mcpToken
+        XCTAssertEqual(token.count, 64)
+        let tokenPath = state.mcpTokenURL.path
+        let snapshot = state.buildAPISnapshot()
+
+        let server = ControlServer(port: 0)
+        server.mcpAuthToken = token
+        server.requireMCPAuth = true
+        server.onGetState = { snapshot }
+        server.onGetMCPInfo = {
+            [
+                "name": "voxcore",
+                "protocol": "mcp-streamable-http",
+                "mcpAuthRequired": true,
+                "mcpTokenPath": tokenPath,
+                "toolCount": VoxCoreMCPServer.toolCount
+            ]
+        }
+        server.onMCPRequest = { [weak self] body in
+            guard let self = self else { return nil }
+            return await VoxCoreMCPServer.handleRequest(state: self.state, body: body)
+        }
+
+        let readyExp = expectation(description: "ControlServer ready on loopback")
+        var actualPort: UInt16 = 0
+        server.onReady = { p in
+            actualPort = p
+            readyExp.fulfill()
+        }
+        server.start()
+        defer { server.stop() }
+        await fulfillment(of: [readyExp], timeout: 5.0)
+        XCTAssertGreaterThan(actualPort, 0)
+
+        let baseURL = URL(string: "http://127.0.0.1:\(actualPort)")!
+        let session = URLSession(configuration: .ephemeral)
+        let initBody = try JSONSerialization.data(withJSONObject: [
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": ["protocolVersion": "2025-03-26"]
+        ])
+
+        // 1. POST /mcp without token -> 401 + WWW-Authenticate: Bearer
+        var noAuthReq = URLRequest(url: baseURL.appendingPathComponent("mcp"))
+        noAuthReq.httpMethod = "POST"
+        noAuthReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        noAuthReq.httpBody = initBody
+        let (_, noAuthResp) = try await session.data(for: noAuthReq)
+        let noAuthHTTP = try XCTUnwrap(noAuthResp as? HTTPURLResponse)
+        XCTAssertEqual(noAuthHTTP.statusCode, 401)
+        XCTAssertTrue(noAuthHTTP.value(forHTTPHeaderField: "WWW-Authenticate")?.contains("Bearer") == true)
+
+        // 2. POST /mcp with wrong token -> 401
+        var badAuthReq = noAuthReq
+        badAuthReq.setValue("Bearer deadbeef", forHTTPHeaderField: "Authorization")
+        let (_, badAuthResp) = try await session.data(for: badAuthReq)
+        XCTAssertEqual((badAuthResp as? HTTPURLResponse)?.statusCode, 401)
+
+        // 3. GET /mcp without token -> 401
+        let (_, getNoAuthResp) = try await session.data(from: baseURL.appendingPathComponent("mcp"))
+        XCTAssertEqual((getNoAuthResp as? HTTPURLResponse)?.statusCode, 401)
+
+        // 4. OPTIONS /mcp without token -> 204 + Authorization in CORS Allow-Headers
+        var optReq = URLRequest(url: baseURL.appendingPathComponent("mcp"))
+        optReq.httpMethod = "OPTIONS"
+        let (_, optResp) = try await session.data(for: optReq)
+        let optHTTP = try XCTUnwrap(optResp as? HTTPURLResponse)
+        XCTAssertEqual(optHTTP.statusCode, 204)
+        XCTAssertTrue(optHTTP.value(forHTTPHeaderField: "Access-Control-Allow-Headers")?.contains("Authorization") == true)
+
+        func authedPOST(path: String, json: Any) async throws -> (Data, HTTPURLResponse) {
+            var req = URLRequest(url: URL(string: "http://127.0.0.1:\(actualPort)\(path)")!)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            req.httpBody = try JSONSerialization.data(withJSONObject: json)
+            let (d, r) = try await session.data(for: req)
+            return (d, try XCTUnwrap(r as? HTTPURLResponse))
+        }
+
+        // 5. initialize, notifications/initialized (202), tools/list (>= 42), tools/call get_state
+        let (initData, initHTTP) = try await authedPOST(path: "/mcp", json: [
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": ["protocolVersion": "2025-03-26"]
+        ])
+        XCTAssertEqual(initHTTP.statusCode, 200)
+        let initJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: initData) as? [String: Any])
+        XCTAssertEqual(((initJSON["result"] as? [String: Any])?["serverInfo"] as? [String: Any])?["name"] as? String, "voxcore")
+
+        let (notifData, notifHTTP) = try await authedPOST(path: "/mcp", json: [
+            "jsonrpc": "2.0", "method": "notifications/initialized"
+        ])
+        XCTAssertEqual(notifHTTP.statusCode, 202)
+        XCTAssertTrue(notifData.isEmpty)
+
+        let (listData, listHTTP) = try await authedPOST(path: "/mcp", json: [
+            "jsonrpc": "2.0", "id": 2, "method": "tools/list"
+        ])
+        XCTAssertEqual(listHTTP.statusCode, 200)
+        let listJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: listData) as? [String: Any])
+        let tools = try XCTUnwrap((listJSON["result"] as? [String: Any])?["tools"] as? [[String: Any]])
+        XCTAssertGreaterThanOrEqual(tools.count, 42)
+
+        let (callData, callHTTP) = try await authedPOST(path: "/mcp", json: [
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": ["name": "get_state", "arguments": [:]]
+        ])
+        XCTAssertEqual(callHTTP.statusCode, 200)
+        let callJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: callData) as? [String: Any])
+        XCTAssertEqual((callJSON["result"] as? [String: Any])?["isError"] as? Bool, false)
+
+        // 6. Trailing slash /mcp/ + JSON-RPC batch
+        let (batchData, batchHTTP) = try await authedPOST(path: "/mcp/", json: [
+            ["jsonrpc": "2.0", "id": 9, "method": "ping"],
+            ["jsonrpc": "2.0", "method": "notifications/initialized"]
+        ])
+        XCTAssertEqual(batchHTTP.statusCode, 200)
+        let batchJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: batchData) as? [[String: Any]])
+        XCTAssertEqual(batchJSON.count, 1)
+        XCTAssertEqual(batchJSON[0]["id"] as? Int, 9)
+
+        // 7. GET /mcp with Accept: text/event-stream -> 405 + Allow: POST, OPTIONS
+        var sseReq = URLRequest(url: baseURL.appendingPathComponent("mcp"))
+        sseReq.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        sseReq.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        let (_, sseResp) = try await session.data(for: sseReq)
+        let sseHTTP = try XCTUnwrap(sseResp as? HTTPURLResponse)
+        XCTAssertEqual(sseHTTP.statusCode, 405)
+        XCTAssertEqual(sseHTTP.value(forHTTPHeaderField: "Allow"), "POST, OPTIONS")
+
+        // 8. GET /mcp with Accept: application/json -> 200 discovery JSON
+        var infoReq = URLRequest(url: baseURL.appendingPathComponent("mcp"))
+        infoReq.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        infoReq.setValue("application/json", forHTTPHeaderField: "Accept")
+        let (infoData, infoResp) = try await session.data(for: infoReq)
+        XCTAssertEqual((infoResp as? HTTPURLResponse)?.statusCode, 200)
+        let infoJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: infoData) as? [String: Any])
+        XCTAssertEqual(infoJSON["mcpAuthRequired"] as? Bool, true)
+
+        // 9. DELETE /mcp -> 405
+        var delReq = URLRequest(url: baseURL.appendingPathComponent("mcp"))
+        delReq.httpMethod = "DELETE"
+        delReq.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        let (_, delResp) = try await session.data(for: delReq)
+        XCTAssertEqual((delResp as? HTTPURLResponse)?.statusCode, 405)
+
+        // 10. Raw TCP chunked Transfer-Encoding POST /mcp
+        let chunkedResponse = try await Task.detached { () -> String in
+            let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+            guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+            defer { Darwin.close(fd) }
+
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = actualPort.bigEndian
+            addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+
+            let connectRes = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            guard connectRes == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+
+            let payload = "{\"jsonrpc\":\"2.0\",\"id\":77,\"method\":\"ping\"}"
+            let pBytes = Array(payload.utf8)
+            let split = 12
+            let c1 = String(bytes: pBytes[0..<split], encoding: .utf8)!
+            let c2 = String(bytes: pBytes[split...], encoding: .utf8)!
+            let reqStr =
+                "POST /mcp HTTP/1.1\r\n" +
+                "Host: 127.0.0.1:\(actualPort)\r\n" +
+                "Authorization: Bearer \(token)\r\n" +
+                "Content-Type: application/json\r\n" +
+                "Transfer-Encoding: chunked\r\n" +
+                "Connection: close\r\n\r\n" +
+                "\(String(split, radix: 16))\r\n\(c1)\r\n" +
+                "\(String(pBytes.count - split, radix: 16))\r\n\(c2)\r\n" +
+                "0\r\n\r\n"
+
+            let reqBytes = Array(reqStr.utf8)
+            _ = reqBytes.withUnsafeBytes { Darwin.send(fd, $0.baseAddress, reqBytes.count, 0) }
+
+            var received = Data()
+            var buf = [UInt8](repeating: 0, count: 4096)
+            while true {
+                let n = Darwin.recv(fd, &buf, buf.count, 0)
+                if n <= 0 { break }
+                received.append(contentsOf: buf[0..<n])
+            }
+            return String(decoding: received, as: UTF8.self)
+        }.value
+        XCTAssertTrue(chunkedResponse.hasPrefix("HTTP/1.1 200 OK"), "Got: \(chunkedResponse)")
+        XCTAssertTrue(chunkedResponse.contains("\"id\":77"))
+        XCTAssertTrue(chunkedResponse.contains("\"result\":{}"))
+
+        // 11. GET /api/state without token -> 200, metadata present, token secret absent
+        let (stateData, stateResp) = try await session.data(from: baseURL.appendingPathComponent("api/state"))
+        XCTAssertEqual((stateResp as? HTTPURLResponse)?.statusCode, 200)
+        let stateStr = String(decoding: stateData, as: UTF8.self)
+        XCTAssertFalse(stateStr.contains(token), "mcpToken must never appear in /api/state")
+        let stateJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: stateData) as? [String: Any])
+        XCTAssertEqual(stateJSON["mcpAuthRequired"] as? Bool, true)
+        XCTAssertEqual(stateJSON["mcpTokenPath"] as? String, tokenPath)
     }
 }

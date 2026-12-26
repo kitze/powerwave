@@ -5,16 +5,28 @@ import CryptoKit
 /// Zero-dependency native HTTP REST + RFC 6455 WebSocket server on 127.0.0.1:48955
 /// Powers the Freedeck (.sdPlugin) integration, Stream Deck+ dials, and local automation.
 public final class ControlServer {
+    public static let maxRequestBodyBytes = 16_777_216
+
+    public enum ChunkedDecodeResult: Equatable {
+        case complete(Data)
+        case incomplete
+        case invalid
+    }
+
     public let port: UInt16
+    public private(set) var boundPort: UInt16 = 0
     public private(set) var isRunning: Bool = false
     public private(set) var connectedClients: Int = 0
 
+    public var onReady: ((UInt16) -> Void)?
     public var onGetState: (() -> [String: Any])?
     public var onAction: (([String: Any]) -> [String: Any])?
     public var onGetVoiceLabRecordings: (() -> [String: Any])?
     public var onGetVoiceLabRecordingById: ((String) -> [String: Any]?)?
     public var onGetMCPInfo: (() -> [String: Any])?
     public var onMCPRequest: ((Data) async -> Data?)?
+    public var mcpAuthToken: String?
+    public var requireMCPAuth: Bool = true
 
     private var listener: NWListener?
     private let queue = DispatchQueue(label: "com.kitze.voxcore.controlserver")
@@ -29,10 +41,16 @@ public final class ControlServer {
         do {
             let params = NWParameters.tcp
             params.allowLocalEndpointReuse = true
-            let nwPort = NWEndpoint.Port(rawValue: port)!
-            let listener = try NWListener(using: params, on: nwPort)
+            let nwPort: NWEndpoint.Port = (port == 0) ? .any : NWEndpoint.Port(rawValue: port)!
+            params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: nwPort)
+            let listener = try NWListener(using: params)
             listener.stateUpdateHandler = { [weak self] st in
-                if case .ready = st { self?.isRunning = true }
+                if case .ready = st, let self = self {
+                    self.isRunning = true
+                    let actual = listener.port?.rawValue ?? self.port
+                    self.boundPort = actual
+                    self.onReady?(actual)
+                }
             }
             listener.newConnectionHandler = { [weak self] conn in
                 self?.handleConnection(conn)
@@ -41,11 +59,13 @@ public final class ControlServer {
             self.listener = listener
         } catch {
             isRunning = false
+            boundPort = 0
         }
     }
 
     public func stop() {
         isRunning = false
+        boundPort = 0
         listener?.cancel()
         listener = nil
         queue.async { [weak self] in
@@ -88,7 +108,82 @@ public final class ControlServer {
         }
     }
 
-    private func readHTTPRequest(_ conn: NWConnection, accumulated: Data) {
+    internal static func decodeChunkedBody(_ data: Data) -> ChunkedDecodeResult {
+        let crlf = Data("\r\n".utf8)
+        let doubleCRLF = Data("\r\n\r\n".utf8)
+        var decoded = Data()
+        var idx = data.startIndex
+
+        while true {
+            guard let lineEnd = data.range(of: crlf, options: [], in: idx..<data.endIndex) else {
+                return .incomplete
+            }
+            let lineData = data.subdata(in: idx..<lineEnd.lowerBound)
+            guard let lineStr = String(data: lineData, encoding: .ascii) else {
+                return .invalid
+            }
+            let sizeToken = lineStr.split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false)[0]
+                .trimmingCharacters(in: .whitespaces)
+            guard !sizeToken.isEmpty, let chunkSize = Int(sizeToken, radix: 16), chunkSize >= 0 else {
+                return .invalid
+            }
+
+            idx = lineEnd.upperBound
+            if chunkSize == 0 {
+                if data.distance(from: idx, to: data.endIndex) < 2 {
+                    return .incomplete
+                }
+                let nextTwo = data.subdata(in: idx..<data.index(idx, offsetBy: 2))
+                if nextTwo == crlf {
+                    return .complete(decoded)
+                }
+                // Optional trailer headers terminated by CRLF CRLF
+                if data.range(of: doubleCRLF, options: [], in: idx..<data.endIndex) != nil {
+                    return .complete(decoded)
+                }
+                return .incomplete
+            }
+
+            guard chunkSize <= maxRequestBodyBytes - decoded.count else {
+                return .invalid
+            }
+            let remaining = data.distance(from: idx, to: data.endIndex)
+            if remaining < chunkSize + 2 {
+                return .incomplete
+            }
+            let chunkEnd = data.index(idx, offsetBy: chunkSize)
+            let trailerEnd = data.index(chunkEnd, offsetBy: 2)
+            guard data.subdata(in: chunkEnd..<trailerEnd) == crlf else {
+                return .invalid
+            }
+            decoded.append(data.subdata(in: idx..<chunkEnd))
+            idx = trailerEnd
+        }
+    }
+
+    private static func constantTimeEqual(_ a: String, _ b: String) -> Bool {
+        let digestA = Array(SHA256.hash(data: Data(a.utf8)))
+        let digestB = Array(SHA256.hash(data: Data(b.utf8)))
+        var diff: UInt8 = 0
+        for i in 0..<digestA.count {
+            diff |= digestA[i] ^ digestB[i]
+        }
+        return diff == 0
+    }
+
+    private func isMCPAuthorized(headers: [String: String]) -> Bool {
+        if !requireMCPAuth { return true }
+        guard let expected = mcpAuthToken, !expected.isEmpty else { return false }
+        guard let raw = headers["authorization"] else { return false }
+        let parts = raw.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
+        guard parts.count == 2, parts[0].caseInsensitiveCompare("Bearer") == .orderedSame else {
+            return false
+        }
+        let presented = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
+        return Self.constantTimeEqual(presented, expected)
+    }
+
+    private func readHTTPRequest(_ conn: NWConnection, accumulated: Data, sentContinue: Bool = false) {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
             guard let self = self else { return }
             guard let data = data, !data.isEmpty, error == nil else {
@@ -100,7 +195,7 @@ public final class ControlServer {
 
             guard let headerEnd = buf.range(of: Data("\r\n\r\n".utf8)) else {
                 if !isComplete && buf.count < 32768 {
-                    self.readHTTPRequest(conn, accumulated: buf)
+                    self.readHTTPRequest(conn, accumulated: buf, sentContinue: sentContinue)
                 } else {
                     conn.cancel()
                 }
@@ -134,25 +229,71 @@ public final class ControlServer {
                 return
             }
 
-            // Read full HTTP body if Content-Length specified
-            let contentLength = Int(headers["content-length"] ?? "0") ?? 0
             let currentBody = buf.subdata(in: bodyStart..<buf.count)
-            if currentBody.count < contentLength && !isComplete {
-                self.readHTTPRequest(conn, accumulated: buf)
+            let wantsContinue = (headers["expect"]?.lowercased() == "100-continue") && !sentContinue
+
+            if headers["transfer-encoding"]?.lowercased().contains("chunked") == true {
+                switch Self.decodeChunkedBody(currentBody) {
+                case .complete(let decoded):
+                    self.handleHTTP(conn, method: method, path: path, headers: headers, body: decoded)
+                case .incomplete:
+                    if !isComplete && buf.count < Self.maxRequestBodyBytes {
+                        if wantsContinue {
+                            conn.send(content: Data("HTTP/1.1 100 Continue\r\n\r\n".utf8), completion: .idempotent)
+                        }
+                        self.readHTTPRequest(conn, accumulated: buf, sentContinue: sentContinue || wantsContinue)
+                    } else {
+                        self.sendHTTP(conn, status: "400 Bad Request", json: ["error": "Incomplete chunked body"])
+                    }
+                case .invalid:
+                    self.sendHTTP(conn, status: "400 Bad Request", json: ["error": "Invalid chunked encoding"])
+                }
                 return
             }
 
-            self.handleHTTP(conn, method: method, path: path, body: currentBody)
+            // Read full HTTP body if Content-Length specified
+            let contentLength = Int(headers["content-length"] ?? "0") ?? 0
+            if contentLength < 0 {
+                self.sendHTTP(conn, status: "400 Bad Request", json: ["error": "Invalid Content-Length"])
+                return
+            }
+            if contentLength > Self.maxRequestBodyBytes {
+                self.sendHTTP(conn, status: "413 Payload Too Large", json: ["error": "Request body exceeds limit"])
+                return
+            }
+            if currentBody.count < contentLength {
+                if !isComplete {
+                    if wantsContinue {
+                        conn.send(content: Data("HTTP/1.1 100 Continue\r\n\r\n".utf8), completion: .idempotent)
+                    }
+                    self.readHTTPRequest(conn, accumulated: buf, sentContinue: sentContinue || wantsContinue)
+                } else {
+                    self.sendHTTP(conn, status: "400 Bad Request", json: ["error": "Incomplete request body"])
+                }
+                return
+            }
+
+            let bodySlice = contentLength > 0 ? Data(currentBody.prefix(contentLength)) : Data()
+            self.handleHTTP(conn, method: method, path: path, headers: headers, body: bodySlice)
         }
     }
 
-    private func handleHTTP(_ conn: NWConnection, method: String, path: String, body: Data) {
+    private func handleHTTP(_ conn: NWConnection, method: String, path: String, headers: [String: String], body: Data) {
         let cleanPath = path.split(separator: "?", maxSplits: 1).first.map(String.init) ?? path
         if method == "OPTIONS" {
             sendHTTP(conn, status: "204 No Content", json: nil)
             return
         }
-        if cleanPath == "/mcp" {
+        if cleanPath == "/mcp" || cleanPath == "/mcp/" {
+            guard isMCPAuthorized(headers: headers) else {
+                sendHTTP(
+                    conn,
+                    status: "401 Unauthorized",
+                    json: ["error": "Unauthorized", "message": "Missing or invalid Bearer token"],
+                    extraHeaders: [("WWW-Authenticate", "Bearer realm=\"voxcore-mcp\"")]
+                )
+                return
+            }
             if method == "POST" {
                 guard let handler = onMCPRequest else {
                     sendHTTP(conn, status: "503 Service Unavailable", json: ["error": "MCP handler unavailable"])
@@ -169,12 +310,32 @@ public final class ControlServer {
                 }
                 return
             }
-            let info = onGetMCPInfo?() ?? [
-                "name": "voxcore",
-                "protocol": "mcp-streamable-http",
-                "endpoint": "http://127.0.0.1:\(port)/mcp"
-            ]
-            sendHTTP(conn, status: "200 OK", json: info)
+            if method == "GET" {
+                if headers["accept"]?.lowercased().contains("text/event-stream") == true {
+                    sendHTTP(
+                        conn,
+                        status: "405 Method Not Allowed",
+                        json: ["error": "SSE stream not supported; use POST /mcp"],
+                        extraHeaders: [("Allow", "POST, OPTIONS")]
+                    )
+                    return
+                }
+                let actualPort = boundPort > 0 ? boundPort : port
+                let info = onGetMCPInfo?() ?? [
+                    "name": "voxcore",
+                    "protocol": "mcp-streamable-http",
+                    "endpoint": "http://127.0.0.1:\(actualPort)/mcp",
+                    "mcpAuthRequired": requireMCPAuth
+                ]
+                sendHTTP(conn, status: "200 OK", json: info)
+                return
+            }
+            sendHTTP(
+                conn,
+                status: "405 Method Not Allowed",
+                json: ["error": "Method not allowed"],
+                extraHeaders: [("Allow", "POST, OPTIONS")]
+            )
             return
         }
         if method == "GET" && (cleanPath == "/api/state" || cleanPath == "/health" || cleanPath == "/") {
@@ -210,22 +371,25 @@ public final class ControlServer {
         sendHTTP(conn, status: "404 Not Found", json: ["error": "Not found", "path": cleanPath])
     }
 
-    private func sendHTTP(_ conn: NWConnection, status: String, json: [String: Any]?) {
+    private func sendHTTP(_ conn: NWConnection, status: String, json: [String: Any]?, extraHeaders: [(String, String)] = []) {
         let bodyData: Data
         if let json = json, let d = try? JSONSerialization.data(withJSONObject: json) {
             bodyData = d
         } else {
             bodyData = Data()
         }
-        sendRawHTTP(conn, status: status, contentType: "application/json", body: bodyData)
+        sendRawHTTP(conn, status: status, contentType: "application/json", body: bodyData, extraHeaders: extraHeaders)
     }
 
-    private func sendRawHTTP(_ conn: NWConnection, status: String, contentType: String, body bodyData: Data) {
+    private func sendRawHTTP(_ conn: NWConnection, status: String, contentType: String, body bodyData: Data, extraHeaders: [(String, String)] = []) {
         var resp = "HTTP/1.1 \(status)\r\n"
         resp += "Content-Type: \(contentType)\r\n"
         resp += "Access-Control-Allow-Origin: *\r\n"
-        resp += "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-        resp += "Access-Control-Allow-Headers: Content-Type, Accept, Mcp-Session-Id\r\n"
+        resp += "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n"
+        resp += "Access-Control-Allow-Headers: Content-Type, Accept, Authorization, Mcp-Session-Id, MCP-Protocol-Version\r\n"
+        for (name, value) in extraHeaders {
+            resp += "\(name): \(value)\r\n"
+        }
         resp += "Content-Length: \(bodyData.count)\r\n"
         resp += "Connection: close\r\n\r\n"
         var packet = Data(resp.utf8)

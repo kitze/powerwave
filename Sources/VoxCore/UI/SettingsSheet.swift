@@ -186,7 +186,7 @@ public struct SettingsSheet: View {
                         Text("Freedeck .sdPlugin: \(DriverInstaller.isFreedeckPluginInstalled ? "Installed in ~/Library/Application Support/Freedeck/Plugins" : "Not found")")
                             .font(.system(size: 11))
                             .foregroundColor(Theme.text1)
-                        Text("MCP: http://127.0.0.1:\(state.apiPort)/mcp · voxcore-mcp (\(VoxCoreMCPServer.toolCount) tools)")
+                        Text("MCP: http://127.0.0.1:\(state.apiPort)/mcp · Bearer auth · \(VoxCoreMCPServer.toolCount) tools")
                             .font(Theme.mono10)
                             .foregroundColor(Theme.cyan)
                         Text("Connected WebSocket clients: \(state.wsClientsCount) · Version \(VoxCoreStorage.appVersion) (\(String(VoxCoreStorage.gitCommit.prefix(7))))")

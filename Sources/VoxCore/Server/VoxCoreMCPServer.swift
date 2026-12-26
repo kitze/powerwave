@@ -8,9 +8,43 @@ public enum VoxCoreMCPServer {
 
     @MainActor
     public static func handleRequest(state: AppState, body: Data) async -> Data? {
-        guard let req = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
-              let method = req["method"] as? String else {
+        guard let parsed = try? JSONSerialization.jsonObject(with: body) else {
             return makeJSONRPCError(id: NSNull(), code: -32700, message: "Parse error")
+        }
+
+        if let batch = parsed as? [Any] {
+            if batch.isEmpty {
+                return makeJSONRPCError(id: NSNull(), code: -32600, message: "Invalid Request")
+            }
+            var responses: [[String: Any]] = []
+            for item in batch {
+                if let req = item as? [String: Any] {
+                    if let resp = await handleSingleObject(state: state, req: req) {
+                        responses.append(resp)
+                    }
+                } else {
+                    responses.append(makeJSONRPCErrorObject(id: NSNull(), code: -32600, message: "Invalid Request"))
+                }
+            }
+            if responses.isEmpty {
+                return nil
+            }
+            return try? JSONSerialization.data(withJSONObject: responses)
+        }
+
+        guard let req = parsed as? [String: Any] else {
+            return makeJSONRPCError(id: NSNull(), code: -32600, message: "Invalid Request")
+        }
+        guard let resp = await handleSingleObject(state: state, req: req) else {
+            return nil
+        }
+        return try? JSONSerialization.data(withJSONObject: resp)
+    }
+
+    @MainActor
+    private static func handleSingleObject(state: AppState, req: [String: Any]) async -> [String: Any]? {
+        guard let method = req["method"] as? String else {
+            return makeJSONRPCErrorObject(id: req["id"] ?? NSNull(), code: -32600, message: "Invalid Request")
         }
 
         let id = req["id"]
@@ -34,25 +68,25 @@ public enum VoxCoreMCPServer {
                     "version": VoxCoreStorage.appVersion
                 ]
             ]
-            return makeJSONRPCResult(id: id!, result: result)
+            return makeJSONRPCResultObject(id: id!, result: result)
 
         case "ping":
-            return makeJSONRPCResult(id: id!, result: [:])
+            return makeJSONRPCResultObject(id: id!, result: [:])
 
         case "tools/list":
-            return makeJSONRPCResult(id: id!, result: ["tools": toolDefinitions()])
+            return makeJSONRPCResultObject(id: id!, result: ["tools": toolDefinitions()])
 
         case "tools/call":
             let toolName = (params["name"] as? String) ?? ""
             let args = (params["arguments"] as? [String: Any]) ?? [:]
             let (text, isError) = await executeTool(state: state, name: toolName, args: args)
-            return makeJSONRPCResult(id: id!, result: [
+            return makeJSONRPCResultObject(id: id!, result: [
                 "content": [["type": "text", "text": text]],
                 "isError": isError
             ])
 
         default:
-            return makeJSONRPCError(id: id!, code: -32601, message: "Method not found: \(method)")
+            return makeJSONRPCErrorObject(id: id!, code: -32601, message: "Method not found: \(method)")
         }
     }
 
@@ -809,14 +843,20 @@ public enum VoxCoreMCPServer {
 
     // MARK: - JSON-RPC Helpers
 
+    private static func makeJSONRPCResultObject(id: Any, result: [String: Any]) -> [String: Any] {
+        ["jsonrpc": "2.0", "id": id, "result": result]
+    }
+
+    private static func makeJSONRPCErrorObject(id: Any, code: Int, message: String) -> [String: Any] {
+        ["jsonrpc": "2.0", "id": id, "error": ["code": code, "message": message]]
+    }
+
     private static func makeJSONRPCResult(id: Any, result: [String: Any]) -> Data? {
-        let obj: [String: Any] = ["jsonrpc": "2.0", "id": id, "result": result]
-        return try? JSONSerialization.data(withJSONObject: obj)
+        try? JSONSerialization.data(withJSONObject: makeJSONRPCResultObject(id: id, result: result))
     }
 
     private static func makeJSONRPCError(id: Any, code: Int, message: String) -> Data? {
-        let obj: [String: Any] = ["jsonrpc": "2.0", "id": id, "error": ["code": code, "message": message]]
-        return try? JSONSerialization.data(withJSONObject: obj)
+        try? JSONSerialization.data(withJSONObject: makeJSONRPCErrorObject(id: id, code: code, message: message))
     }
 
     // MARK: - Tool Schema Definitions (42 Tools)

@@ -27,12 +27,12 @@ Native macOS Swift 6 / C11 / C++17 audio studio & mixer replacing Elgato Wave Li
   - `processed.wav` (24-bit stereo PCM, post-DSP + AU/VST3)
   - `snapshot.json` (hardware, routing, full DSP params, plugin chain + readable params + state blobs, raw/processed Peak/dBTP/RMS/Integrated & Momentary LUFS/Floor/SNR/Sub-70Hz%, `hardwareVerdict`)
 - Top-level `index.json` summarizes all takes and self-heals on load.
-- Local HTTP & Streamable HTTP MCP API (`127.0.0.1:48955` Stable / `48956` Dev):
+- Local HTTP & Streamable HTTP MCP API (strictly bound to loopback `127.0.0.1:48955` Stable / `48956` Dev):
   - `GET /api/state`
   - `GET /api/voice-lab/recordings`
   - `GET /api/voice-lab/recordings/:id`
   - `POST /api/action`
-  - `GET /mcp` & `POST /mcp` (42-tool 100%-coverage MCP server, also exposed via `voxcore-mcp` stdio shim symlinked into `~/.local/bin/voxcore-mcp`)
+  - `GET /mcp` & `POST /mcp` (also accepts `/mcp/`, supports `Transfer-Encoding: chunked` and JSON-RPC batch arrays; `GET` with `Accept: text/event-stream` and `DELETE` return `405`). Always requires `Authorization: Bearer <token>` from `<AppSupport>/mcp-token` (`~/Library/Application Support/VoxCore/mcp-token` Stable / `VoxCore Dev/mcp-token` Dev, mode `0600`, auto-generated 64-char hex on first boot). `voxcore-mcp` auto-loads that token file (or `VOXCORE_MCP_TOKEN` / `VOXCORE_MCP_TOKEN_FILE`).
 - Per-channel **Monitor Tap Mode** (`raw`, `dspOnly`, `lowLatencyPlugins` ≤5 ms, `full`) + independent Monitor volume/mute let wireless headphone monitoring skip high-latency plugins like `AUSoundIsolation` (76 ms) while `VoxCore MicFX` & `VoxCore Stream` keep the full chain.
 
 ## Build, Test & Packaging (Mac Studio Only)

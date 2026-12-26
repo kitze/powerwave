@@ -67,6 +67,8 @@ public final class AppState: ObservableObject {
     public let engine = VoxAudioEngine()
     public let dataDirectory: URL
     public let voiceLabStore: VoiceLabStore
+    public let mcpTokenURL: URL
+    public let mcpToken: String
     private let engineQueue = DispatchQueue(label: "com.kitze.voxcore.engine.control", qos: .userInitiated)
     private var server: ControlServer
     private var meterTimer: Timer?
@@ -81,6 +83,15 @@ public final class AppState: ObservableObject {
         self.dataDirectory = appSup
         self.configURL = appSup.appendingPathComponent("config.json")
         self.voiceLabStore = VoiceLabStore(directory: VoxCoreStorage.recordingsDirectory(baseDir: appSup))
+        let tokenURL = VoxCoreStorage.mcpTokenURL(baseDir: appSup)
+        self.mcpTokenURL = tokenURL
+        if let envToken = ProcessInfo.processInfo.environment["VOXCORE_MCP_TOKEN"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !envToken.isEmpty {
+            self.mcpToken = envToken
+        } else {
+            self.mcpToken = (try? VoxCoreStorage.loadOrCreateMCPToken(baseDir: appSup)) ?? ""
+        }
         let initialPort = VoxCoreStorage.defaultControlPort
         self.apiPort = initialPort
         self.server = ControlServer(port: initialPort)
@@ -913,6 +924,8 @@ public final class AppState: ObservableObject {
 
     // MARK: - Local Control API & Freedeck Bridge
     private func startControlServer() {
+        server.mcpAuthToken = mcpToken
+        server.requireMCPAuth = true
         server.onGetState = { [weak self] in
             var snapshot: [String: Any] = [:]
             let sem = DispatchSemaphore(value: 0)
@@ -964,7 +977,9 @@ public final class AppState: ObservableObject {
                 "version": VoxCoreStorage.appVersion,
                 "protocol": "mcp-streamable-http",
                 "endpoint": "http://127.0.0.1:\(port)/mcp",
-                "toolCount": VoxCoreMCPServer.toolCount
+                "toolCount": VoxCoreMCPServer.toolCount,
+                "mcpAuthRequired": true,
+                "mcpTokenPath": self?.mcpTokenURL.path ?? VoxCoreStorage.mcpTokenURL().path
             ]
         }
 
@@ -1035,6 +1050,8 @@ public final class AppState: ObservableObject {
             "isDevBuild": VoxCoreStorage.isDevBuild,
             "mcpEndpoint": "http://127.0.0.1:\(apiPort)/mcp",
             "mcpToolCount": VoxCoreMCPServer.toolCount,
+            "mcpAuthRequired": true,
+            "mcpTokenPath": mcpTokenURL.path,
             "recordingsDir": voiceLabStore.directory.path,
             "voiceLabTakeCount": voiceLabTakes.count,
             "activePreset": activePresetName,
