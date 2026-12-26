@@ -11,6 +11,8 @@ public final class ControlServer {
 
     public var onGetState: (() -> [String: Any])?
     public var onAction: (([String: Any]) -> [String: Any])?
+    public var onGetVoiceLabRecordings: (() -> [String: Any])?
+    public var onGetVoiceLabRecordingById: ((String) -> [String: Any]?)?
 
     private var listener: NWListener?
     private let queue = DispatchQueue(label: "com.kitze.voxcore.controlserver")
@@ -143,22 +145,42 @@ public final class ControlServer {
     }
 
     private func handleHTTP(_ conn: NWConnection, method: String, path: String, body: Data) {
+        let cleanPath = path.split(separator: "?", maxSplits: 1).first.map(String.init) ?? path
         if method == "OPTIONS" {
             sendHTTP(conn, status: "204 No Content", json: nil)
             return
         }
-        if method == "GET" && (path == "/api/state" || path == "/health" || path == "/") {
+        if method == "GET" && (cleanPath == "/api/state" || cleanPath == "/health" || cleanPath == "/") {
             let state = onGetState?() ?? ["ok": true]
             sendHTTP(conn, status: "200 OK", json: state)
             return
         }
-        if method == "POST" && path == "/api/action" {
+        if method == "GET" && cleanPath == "/api/voice-lab/recordings" {
+            let result = onGetVoiceLabRecordings?() ?? ["count": 0, "recordings": []]
+            sendHTTP(conn, status: "200 OK", json: result)
+            return
+        }
+        if method == "GET" && cleanPath.hasPrefix("/api/voice-lab/recordings/") {
+            let rawID = String(cleanPath.dropFirst("/api/voice-lab/recordings/".count))
+            let id = rawID.removingPercentEncoding ?? rawID
+            guard !id.isEmpty, !id.contains("/"), !id.contains("\\"), !id.contains("..") else {
+                sendHTTP(conn, status: "400 Bad Request", json: ["error": "Invalid recording id"])
+                return
+            }
+            if let item = onGetVoiceLabRecordingById?(id) {
+                sendHTTP(conn, status: "200 OK", json: item)
+            } else {
+                sendHTTP(conn, status: "404 Not Found", json: ["error": "Recording not found", "id": id])
+            }
+            return
+        }
+        if method == "POST" && cleanPath == "/api/action" {
             let payload = (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:]
             let result = onAction?(payload) ?? ["ok": false, "error": "No handler"]
             sendHTTP(conn, status: "200 OK", json: result)
             return
         }
-        sendHTTP(conn, status: "404 Not Found", json: ["error": "Not found", "path": path])
+        sendHTTP(conn, status: "404 Not Found", json: ["error": "Not found", "path": cleanPath])
     }
 
     private func sendHTTP(_ conn: NWConnection, status: String, json: [String: Any]?) {

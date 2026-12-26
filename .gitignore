@@ -23,3 +23,7 @@ logs/
 *.p12
 *.cer
 *.mobileprovision
+
+build/
+dist/
+*.xcuserdata

@@ -1,0 +1,206 @@
+name: Release VoxCore
+
+# Builds, Developer-ID signs, notarizes, and Sparkle-signs VoxCore.app (and bundled
+# VoxCoreAudio.driver) on the Mac Studio Forgejo runner (macos-arm64), then publishes
+# signed Stable/prerelease assets to the private kitze/voxcore GitHub repo so
+# ReleaseFlow serves Sparkle updates at https://releaseflow.net/kitze/voxcore/sparkle/appcast.xml.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 1.1.0)"
+        required: false
+        default: "1.1.0"
+        type: string
+      ref:
+        description: "Branch, tag, or commit to build"
+        required: false
+        default: main
+        type: string
+      variant:
+        description: "Build variant (stable or dev)"
+        required: false
+        default: stable
+        type: choice
+        options:
+          - stable
+          - dev
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-voxcore
+  cancel-in-progress: true
+
+jobs:
+  release:
+    runs-on: macos-arm64
+    timeout-minutes: 60
+    env:
+      VOXCORE_BUILD_DIR: /Users/kitze/agent-work/cache/voxcore/.build
+    steps:
+      - name: Checkout
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+          INPUT_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          if [[ ! -d .git ]]; then
+            git init -q
+            git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          else
+            git remote set-url origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          fi
+          git clean -ffdqx
+          auth="AUTHORIZATION: token $TOKEN"
+          if [[ "${GITHUB_REF:-}" == refs/tags/* ]]; then
+            git -c http.extraheader="$auth" fetch -q origin "+${GITHUB_REF}:${GITHUB_REF}"
+            git checkout -q --detach "$GITHUB_REF"
+          else
+            REF="${INPUT_REF:-main}"
+            [[ "$REF" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "::error::bad ref: $REF"; exit 1; }
+            git -c http.extraheader="$auth" fetch -q origin "$REF"
+            git checkout -q --detach FETCH_HEAD
+          fi
+          git log --oneline -1
+
+      - name: Resolve version & variant
+        id: ver
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_VARIANT: ${{ inputs.variant }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$INPUT_VERSION" ]]; then
+            VERSION="${INPUT_VERSION#v}"
+          elif [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF#refs/tags/v}"
+          else
+            VERSION="1.1.0"
+          fi
+          VARIANT="${INPUT_VARIANT:-stable}"
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            VARIANT="stable"
+          fi
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$ ]] || { echo "::error::bad version: $VERSION"; exit 1; }
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+          echo "variant=$VARIANT" >> "$GITHUB_OUTPUT"
+          echo "Building VoxCore $VERSION ($VARIANT)"
+
+      - name: Run Swift tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="/opt/homebrew/bin:$HOME/.local/bin:$PATH"
+          mkdir -p "$VOXCORE_BUILD_DIR"
+          swift test --scratch-path "$VOXCORE_BUILD_DIR"
+
+      - name: Build, sign, notarize, and Sparkle-sign VoxCore
+        shell: bash
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          VARIANT: ${{ steps.ver.outputs.variant }}
+        run: |
+          set -euo pipefail
+          export PATH="/opt/homebrew/bin:$HOME/.local/bin:$PATH"
+          RUNNER_TEMP="${RUNNER_TEMP:-/tmp/voxcore-runner-tmp}"
+          mkdir -p "$VOXCORE_BUILD_DIR" "$RUNNER_TEMP"
+
+          config="$HOME/.config/isocast-release/env"
+          cleanup() {
+            if [[ -n "${KEYCHAIN_PATH:-}" ]]; then
+              security list-keychains -d user -s ${existing[@]+"${existing[@]}"} || true
+              security delete-keychain "$KEYCHAIN_PATH" || true
+            fi
+          }
+          trap cleanup EXIT
+          if [[ -f "$config" ]]; then
+            set -a; source "$config"; set +a
+            echo "::add-mask::$CSC_KEY_PASSWORD"
+            KEYCHAIN_PATH="$RUNNER_TEMP/voxcore-signing-${GITHUB_RUN_ID:-0}-${GITHUB_RUN_ATTEMPT:-1}.keychain-db"
+            pw="$(openssl rand -base64 32)"
+            echo "::add-mask::$pw"
+            existing=()
+            while IFS= read -r k; do
+              k="${k#"${k%%[![:space:]]*}"}"; k="${k#\"}"; k="${k%\"}"
+              [[ -n "$k" ]] && existing+=("$k")
+            done < <(security list-keychains -d user)
+            security create-keychain -p "$pw" "$KEYCHAIN_PATH"
+            security set-keychain-settings "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$pw" "$KEYCHAIN_PATH"
+            security import "$CSC_LINK" -P "$CSC_KEY_PASSWORD" -T /usr/bin/codesign -k "$KEYCHAIN_PATH" >/dev/null
+            unset CSC_LINK CSC_KEY_PASSWORD
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$pw" "$KEYCHAIN_PATH" >/dev/null
+            security list-keychains -d user -s "$KEYCHAIN_PATH" ${existing[@]+"${existing[@]}"}
+            export CODE_SIGN_KEYCHAIN="$KEYCHAIN_PATH"
+            CODE_SIGN_IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | awk '/Developer ID Application/ { print $2; exit }')"
+            [[ -n "$CODE_SIGN_IDENTITY" ]] || { echo "::error::no Developer ID Application identity in p12"; exit 1; }
+            export CODE_SIGN_IDENTITY
+          fi
+
+          out="$RUNNER_TEMP/voxcore-build"
+          chmod +x Scripts/build-release.sh
+          if [[ "$VARIANT" == "dev" ]]; then
+            Scripts/build-release.sh "$out" --version "$VERSION" --dev --ad-hoc
+          else
+            Scripts/build-release.sh "$out" --version "$VERSION"
+          fi
+          cat "$out/voxcore.env" >> "$GITHUB_ENV"
+
+      - name: Archive latest build on Mac Studio
+        shell: bash
+        env:
+          VARIANT: ${{ steps.ver.outputs.variant }}
+        run: |
+          set -euo pipefail
+          keep="/Users/kitze/agent-work/builds/voxcore/${VARIANT}"
+          mkdir -p "$keep"
+          rm -f "$keep"/*.zip "$keep"/*.dmg "$keep"/*.sig "$keep"/*.sha256 "$keep"/SHA256SUMS
+          cp "$zip" "$zip_sha256" "$dmg" "$dmg_sha256" "$checksums" "$keep/"
+          if [[ -n "${zip_sig:-}" && -f "${zip_sig:-}" ]]; then
+            cp "$zip_sig" "$keep/"
+          fi
+
+      - name: Publish release assets to private GitHub repo for ReleaseFlow
+        if: steps.ver.outputs.variant == 'stable'
+        shell: bash
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          unset GITHUB_TOKEN GH_TOKEN
+          export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+          REPO="kitze/voxcore"
+          VIS="$(gh repo view "$REPO" --json visibility --jq '.visibility')"
+          [[ "$VIS" == "PRIVATE" ]] || { echo "::error::refusing to push to non-private repo $REPO ($VIS)"; exit 1; }
+          if ! git -c credential.helper='!gh auth git-credential' ls-remote --exit-code --tags "https://github.com/${REPO}.git" "refs/tags/${TAG}" >/dev/null 2>&1; then
+            git -c credential.helper='!gh auth git-credential' push "https://github.com/${REPO}.git" "HEAD:refs/tags/${TAG}"
+          fi
+          PRE_FLAG=()
+          if [[ "$VERSION" == *-* ]]; then
+            PRE_FLAG=(--prerelease)
+          fi
+          NOTES="VoxCore ${VERSION} (commit ${commit:0:7})"
+          ASSETS=("$zip" "$zip_sha256" "$dmg" "$dmg_sha256" "$checksums")
+          if [[ -n "${zip_sig:-}" && -f "${zip_sig:-}" ]]; then
+            ASSETS=("$zip" "$zip_sig" "$zip_sha256" "$dmg" "$dmg_sha256" "$checksums")
+          fi
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" --repo "$REPO" --clobber "${ASSETS[@]}"
+          else
+            gh release create "$TAG" --repo "$REPO" \
+              --title "VoxCore ${VERSION}" \
+              ${PRE_FLAG[@]+"${PRE_FLAG[@]}"} \
+              --notes "$NOTES" \
+              "${ASSETS[@]}"
+          fi

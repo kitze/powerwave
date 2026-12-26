@@ -5,6 +5,19 @@ import CoreAudioKit
 import AppKit
 import CVST3Host
 
+private final class PluginWindowDelegate: NSObject, NSWindowDelegate {
+    var onClose: (() -> Void)?
+
+    func windowWillClose(_ notification: Notification) {
+        onClose?()
+    }
+}
+
+private struct VST3StateEnvelope: Codable {
+    let componentBase64: String?
+    let controllerBase64: String?
+}
+
 /// Real-time lock-free Audio Unit (`.component`) and VST3 (`.vst3`) plugin host.
 /// Supports ALL macOS Audio Units (Elgato Marketplace AUs, standalone Voice Focus AU,
 /// Apple Neural Engine AUSoundIsolation, FabFilter, TDR Nova, etc.) + VST3 plugins,
@@ -13,6 +26,8 @@ public final class HostedPluginInstance {
     public let slotID: String
     public let info: AvailablePlugin
     public var bypassed: Bool = false
+    public var onWindowClosed: (() -> Void)?
+    public private(set) var lastRenderStatus: OSStatus = noErr
 
     // AudioUnit backend
     public private(set) var auUnit: AUAudioUnit?
@@ -20,22 +35,26 @@ public final class HostedPluginInstance {
     private var sampleTime: Double = 0
     private var auScratchL = [Float](repeating: 0, count: 4096)
     private var auScratchR = [Float](repeating: 0, count: 4096)
+    private let outBufferList: UnsafeMutableAudioBufferListPointer
 
     // VST3 backend
     private var vst3Handle: OpaquePointer?
 
     // Native GUI window
     private var uiWindow: NSWindow?
+    private var uiWindowDelegate: PluginWindowDelegate?
 
     public init(slotID: String, info: AvailablePlugin, bypassed: Bool = false) {
         self.slotID = slotID
         self.info = info
         self.bypassed = bypassed
+        self.outBufferList = AudioBufferList.allocate(maximumBuffers: 2)
     }
 
     deinit {
         closeUI()
         unload()
+        free(outBufferList.unsafeMutablePointer)
     }
 
     public func load(sampleRate: Double = 48000, maxFrames: UInt32 = 1024, stateBase64: String? = nil) async -> Bool {
@@ -53,22 +72,47 @@ public final class HostedPluginInstance {
             )
             do {
                 let unit = try await AUAudioUnit.instantiate(with: desc, options: [])
-                if let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 2) {
-                    if unit.inputBusses.count > 0 { try? unit.inputBusses[0].setFormat(format) }
-                    if unit.outputBusses.count > 0 { try? unit.outputBusses[0].setFormat(format) }
+                let stereoFmt = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 2)
+                let monoFmt = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1)
+
+                if unit.inputBusses.count > 0 {
+                    if let f = stereoFmt {
+                        if (try? unit.inputBusses[0].setFormat(f)) == nil, let m = monoFmt {
+                            try? unit.inputBusses[0].setFormat(m)
+                        }
+                    }
+                    unit.inputBusses[0].isEnabled = true
                 }
-                unit.maximumFramesToRender = maxFrames
+                if unit.outputBusses.count > 0 {
+                    if let f = stereoFmt {
+                        if (try? unit.outputBusses[0].setFormat(f)) == nil, let m = monoFmt {
+                            try? unit.outputBusses[0].setFormat(m)
+                        }
+                    }
+                    unit.outputBusses[0].isEnabled = true
+                }
+
+                unit.maximumFramesToRender = max(maxFrames, 1024)
+
                 if let b64 = stateBase64, let data = Data(base64Encoded: b64) {
                     let rawObj = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)
                     if let plist = rawObj as? [String: Any] {
                         unit.fullState = plist
                     }
+                } else if info.isAppleSoundIsolation, let tree = unit.parameterTree {
+                    // Default AUSoundIsolation to "Voice" mode (1.0)
+                    if let modeParam = tree.parameter(withAddress: 1) {
+                        modeParam.value = 1.0
+                    }
                 }
+
                 try unit.allocateRenderResources()
                 self.auUnit = unit
                 self.auRenderBlock = unit.renderBlock
+                self.lastRenderStatus = noErr
                 return true
             } catch {
+                NSLog("[VoxCore] Failed to load AU %@: %@", info.name, error.localizedDescription)
                 return false
             }
 
@@ -76,11 +120,14 @@ public final class HostedPluginInstance {
             guard let path = info.vst3BundlePath, let cid = info.vst3ClassIDHex else { return false }
             let handle = path.withCString { p in
                 cid.withCString { c in
-                    vox_vst3_create(p, c, sampleRate, Int32(maxFrames))
+                    vox_vst3_create(p, c, sampleRate, Int32(max(maxFrames, 1024)))
                 }
             }
             guard let handle = handle else { return false }
             self.vst3Handle = handle
+            if let b64 = stateBase64 {
+                restoreVST3StateBase64(b64)
+            }
             return true
         }
     }
@@ -96,31 +143,133 @@ public final class HostedPluginInstance {
     }
 
     public func captureStateBase64() -> String? {
-        guard let state = auUnit?.fullState else { return nil }
-        guard let data = try? PropertyListSerialization.data(fromPropertyList: state, format: .binary, options: 0) else {
-            return nil
+        switch info.format {
+        case .audioUnit:
+            guard let state = auUnit?.fullState else { return nil }
+            guard let data = try? PropertyListSerialization.data(fromPropertyList: state, format: .binary, options: 0) else {
+                return nil
+            }
+            return data.base64EncodedString()
+
+        case .vst3:
+            guard let h = vst3Handle else { return nil }
+            var compPtr: UnsafeMutablePointer<UInt8>?
+            var compLen: Int = 0
+            let hasComp = vox_vst3_get_component_state(h, &compPtr, &compLen)
+            var compB64: String?
+            if hasComp, let p = compPtr, compLen > 0 {
+                compB64 = Data(bytes: p, count: compLen).base64EncodedString()
+                vox_vst3_free_buffer(p)
+            }
+
+            var ctrlPtr: UnsafeMutablePointer<UInt8>?
+            var ctrlLen: Int = 0
+            let hasCtrl = vox_vst3_get_controller_state(h, &ctrlPtr, &ctrlLen)
+            var ctrlB64: String?
+            if hasCtrl, let p = ctrlPtr, ctrlLen > 0 {
+                ctrlB64 = Data(bytes: p, count: ctrlLen).base64EncodedString()
+                vox_vst3_free_buffer(p)
+            }
+
+            guard compB64 != nil || ctrlB64 != nil else { return nil }
+            let env = VST3StateEnvelope(componentBase64: compB64, controllerBase64: ctrlB64)
+            guard let json = try? JSONEncoder().encode(env) else { return nil }
+            return json.base64EncodedString()
         }
-        return data.base64EncodedString()
     }
 
+    private func restoreVST3StateBase64(_ b64: String) {
+        guard let h = vst3Handle,
+              let json = Data(base64Encoded: b64),
+              let env = try? JSONDecoder().decode(VST3StateEnvelope.self, from: json) else { return }
+        let compData = env.componentBase64.flatMap { Data(base64Encoded: $0) }
+        let ctrlData = env.controllerBase64.flatMap { Data(base64Encoded: $0) }
+        if let cd = compData, let kd = ctrlData {
+            cd.withUnsafeBytes { cRaw in
+                kd.withUnsafeBytes { kRaw in
+                    _ = vox_vst3_set_state(
+                        h,
+                        cRaw.bindMemory(to: UInt8.self).baseAddress, cd.count,
+                        kRaw.bindMemory(to: UInt8.self).baseAddress, kd.count
+                    )
+                }
+            }
+        } else if let cd = compData {
+            cd.withUnsafeBytes { cRaw in
+                _ = vox_vst3_set_state(h, cRaw.bindMemory(to: UInt8.self).baseAddress, cd.count, nil, 0)
+            }
+        } else if let kd = ctrlData {
+            kd.withUnsafeBytes { kRaw in
+                _ = vox_vst3_set_state(h, nil, 0, kRaw.bindMemory(to: UInt8.self).baseAddress, kd.count)
+            }
+        }
+    }
+
+    public func captureReadableParameters() -> [String: Double] {
+        var result: [String: Double] = [:]
+        switch info.format {
+        case .audioUnit:
+            guard let params = auUnit?.parameterTree?.allParameters else { return result }
+            for p in params {
+                let baseName = p.displayName.isEmpty ? p.identifier : p.displayName
+                if result[baseName] == nil {
+                    result[baseName] = Double(p.value)
+                } else {
+                    result["\(baseName) (\(p.address))"] = Double(p.value)
+                }
+            }
+        case .vst3:
+            guard let h = vst3Handle else { return result }
+            let count = Int(vox_vst3_get_parameter_count(h))
+            guard count > 0 else { return result }
+            var titleBuf = [CChar](repeating: 0, count: 256)
+            for i in 0..<min(count, 512) {
+                var id: UInt32 = 0
+                var norm: Double = 0
+                if vox_vst3_get_parameter(h, Int32(i), &id, &titleBuf, titleBuf.count, &norm) {
+                    let name = String(cString: titleBuf)
+                    let key = name.isEmpty ? "Param \(id)" : name
+                    result[key] = norm
+                }
+            }
+        }
+        return result
+    }
+
+    /// Maps a normalized `[0...1]` control value to the plugin's primary wet/mix/strength parameter.
+    /// For Apple `AUSoundIsolation` (`aufx:vois:appl`), `Wet/Dry Mix` spans `[-100...100]` where
+    /// `0.0` is dry and `+100.0` is 100% isolated voice (negative isolates background noise!).
     public func setFirstParameterNormalized(_ value: Float) {
         guard let tree = auUnit?.parameterTree else { return }
-        // For AUSoundIsolation, set wet/dry mix or primary strength param
+        let clamped = max(0.0, min(1.0, value))
+
+        if info.isAppleSoundIsolation {
+            if let modeParam = tree.parameter(withAddress: 1) {
+                modeParam.value = 1.0 // "Voice"
+            }
+            if let mixParam = tree.parameter(withAddress: 0) {
+                mixParam.value = clamped * max(1.0, mixParam.maxValue)
+                return
+            }
+        }
+
         for param in tree.allParameters {
             let key = param.displayName.lowercased()
             if key.contains("wet") || key.contains("mix") || key.contains("amount") || key.contains("strength") {
-                let scaled = param.minValue + (param.maxValue - param.minValue) * max(0, min(1, value))
-                param.value = scaled
+                if param.minValue < 0 && param.maxValue > 0 {
+                    param.value = clamped * param.maxValue
+                } else {
+                    param.value = param.minValue + (param.maxValue - param.minValue) * clamped
+                }
                 return
             }
         }
         if let first = tree.allParameters.first {
-            let scaled = first.minValue + (first.maxValue - first.minValue) * max(0, min(1, value))
-            first.value = scaled
+            first.value = first.minValue + (first.maxValue - first.minValue) * clamped
         }
     }
 
-    /// Real-time audio thread processing (zero Swift allocations!)
+    /// Real-time audio thread processing (zero heap allocations!)
     public func processStereo(left: UnsafeMutablePointer<Float>, right: UnsafeMutablePointer<Float>, frames: UInt32) {
         guard !bypassed, frames > 0, frames <= 4096 else { return }
 
@@ -137,10 +286,8 @@ public final class HostedPluginInstance {
                     ts.mSampleTime = sampleTime
                     sampleTime += Double(frames)
 
-                    let outList = AudioBufferList.allocate(maximumBuffers: 2)
-                    defer { free(outList.unsafeMutablePointer) }
-                    outList[0] = AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(byteCount), mData: left)
-                    outList[1] = AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(byteCount), mData: right)
+                    outBufferList[0] = AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(byteCount), mData: left)
+                    outBufferList[1] = AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(byteCount), mData: right)
 
                     let inLPtr = inL.baseAddress!
                     let inRPtr = inR.baseAddress!
@@ -150,7 +297,7 @@ public final class HostedPluginInstance {
                         &ts,
                         frames,
                         0,
-                        outList.unsafeMutablePointer,
+                        outBufferList.unsafeMutablePointer,
                         { _, _, frameCount, _, ioData in
                             let abl = UnsafeMutableAudioBufferListPointer(ioData)
                             let nBytes = Int(frameCount) * MemoryLayout<Float>.size
@@ -163,6 +310,7 @@ public final class HostedPluginInstance {
                             return noErr
                         }
                     )
+                    lastRenderStatus = status
                     if status != noErr {
                         // Fail safe: restore dry audio rather than glitching
                         memcpy(left, inLPtr, byteCount)
@@ -181,6 +329,12 @@ public final class HostedPluginInstance {
             existing.makeKeyAndOrderFront(nil)
             return
         }
+
+        let delegate = PluginWindowDelegate()
+        delegate.onClose = { [weak self] in
+            self?.onWindowClosed?()
+        }
+        self.uiWindowDelegate = delegate
 
         switch info.format {
         case .audioUnit:
@@ -206,6 +360,7 @@ public final class HostedPluginInstance {
                     win.title = "\(self.info.vendor) — \(self.info.name)"
                     win.contentViewController = controller
                     win.isReleasedWhenClosed = false
+                    win.delegate = self.uiWindowDelegate
                     win.center()
                     win.makeKeyAndOrderFront(nil)
                     self.uiWindow = win
@@ -230,6 +385,7 @@ public final class HostedPluginInstance {
                 win.contentView = hostView
             }
             win.isReleasedWhenClosed = false
+            win.delegate = self.uiWindowDelegate
             win.center()
             win.makeKeyAndOrderFront(nil)
             self.uiWindow = win
@@ -243,6 +399,25 @@ public final class HostedPluginInstance {
         DispatchQueue.main.async { [weak self] in
             self?.uiWindow?.close()
             self?.uiWindow = nil
+            self?.uiWindowDelegate = nil
+        }
+    }
+}
+
+public extension AvailablePlugin {
+    var isAppleSoundIsolation: Bool {
+        id == "au:aufx:vois:appl" ||
+            (componentType == kAudioUnitType_Effect
+                && componentSubType == PluginScanner.fourCC("vois")
+                && componentManufacturer == kAudioUnitManufacturer_Apple)
+    }
+
+    var componentIdentifierString: String {
+        switch format {
+        case .audioUnit:
+            return id
+        case .vst3:
+            return vst3ClassIDHex.map { "vst3:\($0)" } ?? id
         }
     }
 }
@@ -342,7 +517,7 @@ public enum PluginScanner {
         }
     }
 
-    private static func fourCC(_ str: String) -> OSType {
+    public static func fourCC(_ str: String) -> OSType {
         var result: OSType = 0
         for byte in str.utf8.prefix(4) {
             result = (result << 8) | OSType(byte)

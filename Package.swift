@@ -7,7 +7,11 @@ let package = Package(
         .macOS(.v15)
     ],
     products: [
-        .executable(name: "VoxCore", targets: ["VoxCore"])
+        .library(name: "VoxCoreCore", targets: ["VoxCoreCore"]),
+        .executable(name: "VoxCore", targets: ["VoxCoreApp"])
+    ],
+    dependencies: [
+        .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.7.0")
     ],
     targets: [
         .target(
@@ -32,8 +36,8 @@ let package = Package(
                 .linkedFramework("CoreFoundation")
             ]
         ),
-        .executableTarget(
-            name: "VoxCore",
+        .target(
+            name: "VoxCoreCore",
             dependencies: ["CVoxDSP", "CVST3Host"],
             path: "Sources/VoxCore",
             swiftSettings: [
@@ -49,6 +53,28 @@ let package = Package(
                 .linkedFramework("SwiftUI"),
                 .linkedFramework("Network"),
                 .linkedFramework("QuartzCore")
+            ]
+        ),
+        .executableTarget(
+            name: "VoxCoreApp",
+            dependencies: [
+                "VoxCoreCore",
+                .product(name: "Sparkle", package: "Sparkle")
+            ],
+            path: "Sources/VoxCoreApp",
+            swiftSettings: [
+                .swiftLanguageMode(.v5)
+            ],
+            linkerSettings: [
+                .unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"])
+            ]
+        ),
+        .testTarget(
+            name: "VoxCoreTests",
+            dependencies: ["VoxCoreCore", "CVoxDSP"],
+            path: "Tests/VoxCoreTests",
+            swiftSettings: [
+                .swiftLanguageMode(.v5)
             ]
         )
     ]

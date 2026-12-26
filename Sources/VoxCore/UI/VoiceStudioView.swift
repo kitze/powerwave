@@ -117,7 +117,7 @@ public struct VoiceStudioView: View {
                 fxPluginRackCard
 
                 if channel.kind.isHardware {
-                    voiceLabCard
+                    VoiceLabHistoryView(state: state, channel: channel)
                 }
             }
             .padding(12)
@@ -497,77 +497,5 @@ public struct VoiceStudioView: View {
                 }
             }
         }
-    }
-
-    private var voiceLabCard: some View {
-        ModuleCard(title: "VOICE LAB (5s RAW vs PROCESSED)", accent: Theme.emerald, badge: state.isVoiceLabRecording ? "REC" : "A/B") {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
-                    Button(action: { state.toggleVoiceLabRecord() }) {
-                        HStack(spacing: 5) {
-                            Circle()
-                                .fill(state.isVoiceLabRecording ? Theme.coral : Theme.emerald)
-                                .frame(width: 7, height: 7)
-                            Text(state.isVoiceLabRecording ? "Stop & Analyze" : "Record 5s Check")
-                                .font(.system(size: 11, weight: .semibold))
-                        }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(state.isVoiceLabRecording ? Theme.coral : Theme.emerald)
-                    .controlSize(.small)
-
-                    if state.voiceLabReport != nil {
-                        Button(state.voiceLabPlaying && !state.voiceLabPlayProcessed ? "■ Stop Raw" : "▶ Raw") {
-                            state.toggleVoiceLabPlayback(processed: false)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-
-                        Button(state.voiceLabPlaying && state.voiceLabPlayProcessed ? "■ Stop Processed" : "▶ Processed") {
-                            state.toggleVoiceLabPlayback(processed: true)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(Theme.cyan)
-                        .controlSize(.small)
-                    }
-                    Spacer()
-                }
-
-                if state.isVoiceLabRecording {
-                    ProgressView(value: state.voiceLabProgress)
-                        .tint(Theme.coral)
-                }
-
-                if let r = state.voiceLabReport {
-                    HStack(spacing: 12) {
-                        statCol("RAW INPUT", peak: r.rawPeakDb, rms: r.rawRmsDb, floor: r.rawNoiseFloorDb, snr: r.rawSnrDb, sub70: r.rawSub70Pct, color: Theme.text1)
-                        Divider().frame(height: 40)
-                        statCol("VOXCORE OUT", peak: r.procPeakDb, rms: r.procRmsDb, floor: r.procNoiseFloorDb, snr: r.procSnrDb, sub70: r.procSub70Pct, color: Theme.emerald)
-                    }
-                    .padding(6)
-                    .background(Theme.bg1)
-                    .cornerRadius(6)
-
-                    Text(r.hardwareVerdict)
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundColor(Theme.cyan)
-                }
-            }
-        }
-    }
-
-    private func statCol(_ title: String, peak: Float, rms: Float, floor: Float, snr: Float, sub70: Float, color: Color) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title)
-                .font(.system(size: 9, weight: .bold, design: .monospaced))
-                .foregroundColor(color)
-            Text(String(format: "Peak %.1f  RMS %.1f  Floor %.1f dBFS", peak, rms, floor))
-                .font(Theme.mono10)
-                .foregroundColor(Theme.text0)
-            Text(String(format: "SNR %.1f dB   Sub-70Hz %.1f%%", snr, sub70))
-                .font(Theme.mono10)
-                .foregroundColor(Theme.text1)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

@@ -29,6 +29,7 @@ final class ChannelRuntime {
     var bufL = [Float](repeating: 0, count: 4096)
     var bufR = [Float](repeating: 0, count: 4096)
     var rawL = [Float](repeating: 0, count: 4096)
+    var rawR = [Float](repeating: 0, count: 4096)
 
     weak var voiceLab: VoiceLabRecorder?
     var isPrimaryMic: Bool = false
@@ -257,8 +258,11 @@ final class ChannelRuntime {
         ioCallbackCount &+= 1
 
         if isPrimaryMic, let lab = voiceLab, lab.isRecording {
-            rawL.withUnsafeMutableBufferPointer { rPtr in
-                memcpy(rPtr.baseAddress!, left, n * MemoryLayout<Float>.size)
+            rawL.withUnsafeMutableBufferPointer { rLPtr in
+                rawR.withUnsafeMutableBufferPointer { rRPtr in
+                    memcpy(rLPtr.baseAddress!, left, n * MemoryLayout<Float>.size)
+                    memcpy(rRPtr.baseAddress!, right, n * MemoryLayout<Float>.size)
+                }
             }
         }
 
@@ -282,8 +286,17 @@ final class ChannelRuntime {
         }
 
         if isPrimaryMic, let lab = voiceLab, lab.isRecording {
-            rawL.withUnsafeBufferPointer { rPtr in
-                lab.ingestAudio(rawL: rPtr.baseAddress!, procL: left, frames: n)
+            rawL.withUnsafeBufferPointer { rLPtr in
+                rawR.withUnsafeBufferPointer { rRPtr in
+                    lab.ingestAudio(
+                        rawL: rLPtr.baseAddress!,
+                        rawR: rRPtr.baseAddress!,
+                        procL: left,
+                        procR: right,
+                        frames: n,
+                        sampleRate: activeSampleRate
+                    )
+                }
             }
         }
 
@@ -296,6 +309,47 @@ final class ChannelRuntime {
         _ = vox_ring_write(ringMonitor, left, right, frames)
         _ = vox_ring_write(ringStream,  left, right, frames)
         _ = vox_ring_write(ringMicFX,   left, right, frames)
+    }
+
+    func capturePluginStates() -> [String: String] {
+        var states: [String: String] = [:]
+        let instances = fxLock.withLock { fxInstances }
+        for inst in instances {
+            if let b64 = inst.captureStateBase64() {
+                states[inst.slotID] = b64
+            }
+        }
+        return states
+    }
+
+    func capturePluginChainSnapshots() -> [VoiceLabPluginSnapshot] {
+        let (iso, slots) = fxLock.withLock { (voiceIsolationPlugin, fxInstances) }
+        var list: [VoiceLabPluginSnapshot] = []
+        if let iso = iso {
+            list.append(VoiceLabPluginSnapshot(
+                slotId: iso.slotID,
+                format: iso.info.format.rawValue,
+                name: iso.info.name,
+                vendor: iso.info.vendor,
+                componentId: iso.info.componentIdentifierString,
+                bypassed: iso.bypassed,
+                parameters: iso.captureReadableParameters(),
+                stateBase64: iso.captureStateBase64()
+            ))
+        }
+        for inst in slots {
+            list.append(VoiceLabPluginSnapshot(
+                slotId: inst.slotID,
+                format: inst.info.format.rawValue,
+                name: inst.info.name,
+                vendor: inst.info.vendor,
+                componentId: inst.info.componentIdentifierString,
+                bypassed: inst.bypassed,
+                parameters: inst.captureReadableParameters(),
+                stateBase64: inst.captureStateBase64()
+            ))
+        }
+        return list
     }
 
     func readMeters() -> MeterData {
@@ -320,6 +374,9 @@ public final class VoxAudioEngine {
     /// Invoked on a background queue when coreaudiod restarts (serviceRestarted = true)
     /// or the CoreAudio hardware device list changes (serviceRestarted = false).
     public var onHardwareTopologyChanged: ((Bool) -> Void)?
+
+    /// Invoked when a hosted plugin UI closes so callers can snapshot & persist plugin state.
+    public var onPluginStateChanged: (() -> Void)?
 
     private let stateLock = NSLock()
     private var runtimes: [ChannelRuntime] = []
@@ -440,8 +497,9 @@ public final class VoxAudioEngine {
     public func syncChannels(_ models: [ChannelModel], bufferFrames: UInt32, forceRestart: Bool = false) {
         let bufferChanged = (self.bufferFrames != bufferFrames)
         self.bufferFrames = bufferFrames
-        stateLock.lock()
-        let existingById = Dictionary(uniqueKeysWithValues: runtimes.map { ($0.channelID, $0) })
+        let existingById: [String: ChannelRuntime] = stateLock.withLock {
+            Dictionary(uniqueKeysWithValues: runtimes.map { ($0.channelID, $0) })
+        }
         var next: [ChannelRuntime] = []
         var errors: [String: String] = [:]
 
@@ -470,9 +528,11 @@ public final class VoxAudioEngine {
                 let slotModels = m.fxSlots
                 let wantIso = m.voiceIsolationEnabled
                 let isoPlugin = PluginScanner.appleSoundIsolationPlugin()
-                Task {
+                Task { [weak self] in
+                    guard let self = self else { return }
                     if wantIso {
                         let iso = HostedPluginInstance(slotID: "ane-iso", info: isoPlugin, bypassed: false)
+                        iso.onWindowClosed = { [weak self] in self?.onPluginStateChanged?() }
                         if await iso.load(sampleRate: self.sampleRate, maxFrames: max(1024, bufferFrames)) {
                             rt.setVoiceIsolationPlugin(iso)
                         }
@@ -480,6 +540,7 @@ public final class VoxAudioEngine {
                     var loaded: [HostedPluginInstance] = []
                     for s in slotModels {
                         let inst = HostedPluginInstance(slotID: s.id, info: s.plugin, bypassed: s.bypassed)
+                        inst.onWindowClosed = { [weak self] in self?.onPluginStateChanged?() }
                         if await inst.load(sampleRate: self.sampleRate, maxFrames: max(1024, bufferFrames), stateBase64: s.stateBase64) {
                             loaded.append(inst)
                         }
@@ -495,9 +556,10 @@ public final class VoxAudioEngine {
             rt.stopSource()
         }
 
-        runtimes = next
-        channelErrors = errors
-        stateLock.unlock()
+        stateLock.withLock {
+            runtimes = next
+            channelErrors = errors
+        }
     }
 
     public func updateChannel(_ model: ChannelModel) {
@@ -517,8 +579,10 @@ public final class VoxAudioEngine {
         if isoNeedsLoad {
             let isoPlugin = PluginScanner.appleSoundIsolationPlugin()
             let strength = model.voiceIsolationStrength
-            Task {
+            Task { [weak self] in
+                guard let self = self else { return }
                 let iso = HostedPluginInstance(slotID: "ane-iso", info: isoPlugin, bypassed: false)
+                iso.onWindowClosed = { [weak self] in self?.onPluginStateChanged?() }
                 if await iso.load(sampleRate: self.sampleRate, maxFrames: max(1024, self.bufferFrames)) {
                     iso.setFirstParameterNormalized(strength)
                     rt.setVoiceIsolationPlugin(iso)
@@ -532,6 +596,7 @@ public final class VoxAudioEngine {
         guard let rt = rt else { return false }
 
         let inst = HostedPluginInstance(slotID: slotID, info: plugin, bypassed: false)
+        inst.onWindowClosed = { [weak self] in self?.onPluginStateChanged?() }
         guard await inst.load(sampleRate: sampleRate, maxFrames: max(1024, bufferFrames)) else { return false }
         var cur = rt.fxInstances
         cur.append(inst)
@@ -823,8 +888,9 @@ public final class VoxAudioEngine {
 
     public func readAllMeters() -> (channels: [String: MeterData], buses: [BusID: MeterData]) {
         var chMeters: [String: MeterData] = [:]
-        stateLock.withLock {
+        if stateLock.try() {
             for rt in runtimes { chMeters[rt.channelID] = rt.readMeters() }
+            stateLock.unlock()
         }
         var monSnap = VoxMeterSnapshot(), strSnap = VoxMeterSnapshot(), mfxSnap = VoxMeterSnapshot()
         vox_dsp_read_meters(busMeterMonitor, &monSnap)
@@ -849,7 +915,7 @@ public final class VoxAudioEngine {
 
     public func channelRuntimeStatuses() -> [String: ChannelRuntimeStatus] {
         var result: [String: ChannelRuntimeStatus] = [:]
-        stateLock.withLock {
+        if stateLock.try() {
             for rt in runtimes {
                 let running: Bool
                 switch rt.model.kind {
@@ -865,8 +931,23 @@ public final class VoxAudioEngine {
                     sampleRate: rt.activeSampleRate
                 )
             }
+            stateLock.unlock()
         }
         return result
+    }
+
+    public func capturePluginStates(forChannel channelID: String) -> [String: String] {
+        guard let rt = stateLock.withLock({ runtimes.first { $0.channelID == channelID } }) else { return [:] }
+        return rt.capturePluginStates()
+    }
+
+    public func capturePluginChainSnapshots(forChannel channelID: String) -> [VoiceLabPluginSnapshot] {
+        guard let rt = stateLock.withLock({ runtimes.first { $0.channelID == channelID } }) else { return [] }
+        return rt.capturePluginChainSnapshots()
+    }
+
+    public func activeSampleRate(forChannel channelID: String) -> Double {
+        stateLock.withLock { runtimes.first { $0.channelID == channelID }?.activeSampleRate ?? sampleRate }
     }
 
     public var estimatedLatencyMs: Double {

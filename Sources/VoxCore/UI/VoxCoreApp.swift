@@ -38,8 +38,9 @@ public final class AppState: ObservableObject {
     @Published public var activePresetName: String = "SM7B Broadcast"
 
     @Published public var driverLoaded: Bool = false
+    @Published public var driverStatus: DriverStatus = .notInstalled(bundled: nil)
     @Published public var latencyMs: Double = 5.3
-    @Published public var apiPort: UInt16 = 48955
+    @Published public var apiPort: UInt16 = VoxCoreStorage.defaultControlPort
     @Published public var wsClientsCount: Int = 0
 
     // UI sheet state
@@ -47,16 +48,23 @@ public final class AppState: ObservableObject {
     @Published public var showAddApp: Bool = false
     @Published public var showSettings: Bool = false
 
-    // Voice Lab state
+    // Voice Lab state & persistent history
     @Published public var isVoiceLabRecording: Bool = false
     @Published public var voiceLabProgress: Double = 0
-    @Published public var voiceLabReport: VoiceAnalysisReport? = nil
+    @Published public var voiceLabDurationSeconds: Double = 5.0
+    @Published public var voiceLabTakes: [VoiceLabTake] = []
+    @Published public var selectedTakeID: String? = nil
+    @Published public var compareTakeID: String? = nil
     @Published public var voiceLabPlaying: Bool = false
-    @Published public var voiceLabPlayProcessed: Bool = true
+    @Published public var voiceLabPlaybackSlot: VoiceLabRecorder.PlaybackSlot = .takeAProcessed
+    @Published public var voiceLabPlaybackProgress: Double = 0
+    @Published public var voiceLabStatusMessage: String? = nil
 
     public let engine = VoxAudioEngine()
+    public let dataDirectory: URL
+    public let voiceLabStore: VoiceLabStore
     private let engineQueue = DispatchQueue(label: "com.kitze.voxcore.engine.control", qos: .userInitiated)
-    private let server = ControlServer(port: 48955)
+    private var server: ControlServer
     private var meterTimer: Timer?
     private var topologyDebounceWork: DispatchWorkItem?
     private var topologyFollowupWork: DispatchWorkItem?
@@ -64,16 +72,32 @@ public final class AppState: ObservableObject {
     private let configURL: URL
 
     public init() {
-        let appSup = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-            .appendingPathComponent("VoxCore", isDirectory: true)
+        let appSup = VoxCoreStorage.appSupportDirectory()
         try? FileManager.default.createDirectory(at: appSup, withIntermediateDirectories: true)
+        self.dataDirectory = appSup
         self.configURL = appSup.appendingPathComponent("config.json")
+        self.voiceLabStore = VoiceLabStore(directory: VoxCoreStorage.recordingsDirectory(baseDir: appSup))
+        let initialPort = VoxCoreStorage.defaultControlPort
+        self.apiPort = initialPort
+        self.server = ControlServer(port: initialPort)
 
         refreshDevices()
         availablePlugins = PluginScanner.scanAll()
 
         if !loadConfiguration() {
             setupDefaultWorkspace()
+        } else if VoxCoreStorage.isDevBuild && apiPort == 48955 {
+            apiPort = 48956
+        }
+
+        if server.port != apiPort {
+            server = ControlServer(port: apiPort)
+        }
+
+        voiceLabTakes = voiceLabStore.loadAllTakes()
+        if let first = voiceLabTakes.first {
+            selectedTakeID = first.id
+            loadTakeIntoPlaybackSlotA(first)
         }
 
         engine.onHardwareTopologyChanged = { [weak self] serviceRestarted in
@@ -81,11 +105,37 @@ public final class AppState: ObservableObject {
                 self?.scheduleHardwareTopologyReconnect(serviceRestarted: serviceRestarted)
             }
         }
+        engine.onPluginStateChanged = { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.saveConfiguration()
+            }
+        }
 
         ensureMicrophonePermission()
         startControlServer()
         startMeterLoop()
         startEngine(forceRestart: true)
+    }
+
+    public func prepareForTermination() {
+        saveConfiguration()
+        server.stop()
+        engine.stopAll()
+    }
+
+    public func importStableConfigIfDev() -> String {
+        guard VoxCoreStorage.isDevBuild else { return "Only available in Dev builds." }
+        do {
+            let copied = try VoxCoreStorage.importStableConfigToDev(destConfigURL: configURL)
+            guard copied else { return "No Stable config.json found." }
+            _ = loadConfiguration()
+            apiPort = 48956
+            saveConfiguration()
+            startEngine(forceRestart: true)
+            return "Imported Stable config (port 48956)."
+        } catch {
+            return "Import failed: \(error.localizedDescription)"
+        }
     }
 
     private func ensureMicrophonePermission() {
@@ -199,6 +249,7 @@ public final class AppState: ObservableObject {
         inputDevices = CoreAudioDevices.inputDevices()
         outputDevices = CoreAudioDevices.outputDevices()
         driverLoaded = DriverInstaller.isDriverLoadedInCoreAudio
+        driverStatus = DriverInstaller.driverStatus(isLoaded: driverLoaded)
     }
 
     public func refreshDevicesAndReconnect() {
@@ -376,24 +427,203 @@ public final class AppState: ObservableObject {
     // MARK: - Voice Lab
     public func toggleVoiceLabRecord() {
         if engine.voiceLab.isRecording {
-            voiceLabReport = engine.voiceLab.stopRecording()
-            isVoiceLabRecording = false
+            finishVoiceLabRecording()
         } else {
-            voiceLabReport = nil
-            engine.voiceLab.startRecording()
+            let sr = engine.activeSampleRate(forChannel: channels.first?.id ?? "mic-1")
+            voiceLabStatusMessage = nil
+            voiceLabPlaying = false
+            engine.voiceLab.startRecording(durationSeconds: voiceLabDurationSeconds, sampleRate: sr)
             isVoiceLabRecording = true
+            voiceLabProgress = 0
         }
     }
 
-    public func toggleVoiceLabPlayback(processed: Bool) {
-        if engine.voiceLab.isPlaying && engine.voiceLab.isPlayingProcessed == processed {
-            engine.voiceLab.stopPlayback()
-            voiceLabPlaying = false
-        } else {
-            voiceLabPlayProcessed = processed
-            engine.voiceLab.startPlayback(processed: processed)
-            voiceLabPlaying = true
+    private func finishVoiceLabRecording() {
+        isVoiceLabRecording = false
+        voiceLabProgress = 0
+        guard let captured = engine.voiceLab.stopRecording() else {
+            voiceLabStatusMessage = "Recording too short — speak for at least 0.5s."
+            return
         }
+        guard let mic = channels.first else { return }
+
+        let inputUID: String
+        let inputName: String
+        let inputMode: String
+        if case .hardwareInput(let uid, let mode) = mic.kind {
+            inputUID = uid
+            inputName = inputDevices.first { $0.uid == uid }?.name ?? "Unknown Input"
+            inputMode = mode.rawValue
+        } else {
+            inputUID = ""
+            inputName = mic.name
+            inputMode = "App Tap"
+        }
+
+        let monitorName = outputDevices.first { $0.uid == monitorOutputUID }?.name ?? "Default"
+        let hw = VoiceLabHardwareSnapshot(
+            channelId: mic.id,
+            channelName: mic.name,
+            inputDeviceUID: inputUID,
+            inputDeviceName: inputName,
+            inputMode: inputMode,
+            inputGainDb: mic.dsp.inputGainDb,
+            monitorOutputUID: monitorOutputUID,
+            monitorOutputName: monitorName,
+            routing: VoiceLabRoutingSnapshot(
+                monitorVolume: mic.monitorVolume,
+                streamVolume: mic.streamVolume,
+                micFXVolume: mic.micFXVolume,
+                mutedMonitor: mic.mutedMonitor,
+                mutedStream: mic.mutedStream,
+                mutedMicFX: mic.mutedMicFX,
+                driverLoaded: driverLoaded
+            )
+        )
+        let dspSnap = VoiceLabDSPSnapshot(
+            activePresetName: activePresetName,
+            bypassAll: mic.dsp.bypassAll,
+            voiceIsolationEnabled: mic.voiceIsolationEnabled,
+            voiceIsolationStrength: mic.voiceIsolationStrength,
+            settings: mic.dsp
+        )
+        let plugins = engine.capturePluginChainSnapshots(forChannel: mic.id)
+        let bf = bufferFrames
+
+        engine.voiceLab.loadPlaybackTakeA(
+            rawL: captured.rawL, rawR: captured.rawR,
+            procL: captured.procL, procR: captured.procR
+        )
+
+        do {
+            let take = try voiceLabStore.saveTake(
+                audio: captured,
+                hardware: hw,
+                dsp: dspSnap,
+                plugins: plugins,
+                bufferFrames: bf
+            )
+            voiceLabTakes.insert(take, at: 0)
+            selectedTakeID = take.id
+            voiceLabStatusMessage = nil
+        } catch {
+            voiceLabStatusMessage = "Failed to save take: \(error.localizedDescription)"
+        }
+    }
+
+    public func selectVoiceLabTake(_ take: VoiceLabTake) {
+        selectedTakeID = take.id
+        if compareTakeID == take.id {
+            compareTakeID = nil
+            engine.voiceLab.clearPlaybackTakeB()
+        }
+        loadTakeIntoPlaybackSlotA(take)
+    }
+
+    private func loadTakeIntoPlaybackSlotA(_ take: VoiceLabTake) {
+        do {
+            let (raw, proc) = try voiceLabStore.loadAudio(for: take)
+            engine.voiceLab.loadPlaybackTakeA(rawL: raw.left, rawR: raw.right, procL: proc.left, procR: proc.right)
+            voiceLabStatusMessage = nil
+        } catch {
+            voiceLabStatusMessage = "Could not load take audio: \(error.localizedDescription)"
+        }
+    }
+
+    public func toggleCompareTake(_ take: VoiceLabTake) {
+        if compareTakeID == take.id {
+            compareTakeID = nil
+            engine.voiceLab.clearPlaybackTakeB()
+            if voiceLabPlaybackSlot == .takeBRaw || voiceLabPlaybackSlot == .takeBProcessed {
+                voiceLabPlaybackSlot = .takeAProcessed
+                voiceLabPlaying = engine.voiceLab.isPlaying
+            }
+            return
+        }
+        do {
+            let (raw, proc) = try voiceLabStore.loadAudio(for: take)
+            engine.voiceLab.loadPlaybackTakeB(rawL: raw.left, rawR: raw.right, procL: proc.left, procR: proc.right)
+            compareTakeID = take.id
+            voiceLabStatusMessage = nil
+        } catch {
+            voiceLabStatusMessage = "Could not load Take B: \(error.localizedDescription)"
+        }
+    }
+
+    public func playOrSwitchVoiceLab(slot: VoiceLabRecorder.PlaybackSlot) {
+        if engine.voiceLab.isPlaying {
+            if engine.voiceLab.currentPlaybackSlot == slot {
+                engine.voiceLab.stopPlayback()
+                voiceLabPlaying = false
+                voiceLabPlaybackProgress = 0
+            } else {
+                voiceLabPlaybackSlot = slot
+                engine.voiceLab.switchPlaybackSlot(slot)
+            }
+        } else {
+            voiceLabPlaybackSlot = slot
+            engine.voiceLab.startPlayback(slot: slot)
+            voiceLabPlaying = engine.voiceLab.isPlaying
+        }
+    }
+
+    public func updateVoiceLabTakeMetadata(id: String, label: String, notes: String) {
+        do {
+            if let updated = try voiceLabStore.updateTakeMetadata(id: id, label: label, notes: notes),
+               let idx = voiceLabTakes.firstIndex(where: { $0.id == id }) {
+                voiceLabTakes[idx] = updated
+            }
+        } catch {
+            voiceLabStatusMessage = "Failed to update take: \(error.localizedDescription)"
+        }
+    }
+
+    public func deleteVoiceLabTake(id: String) {
+        do {
+            try voiceLabStore.deleteTake(id: id)
+            voiceLabTakes.removeAll { $0.id == id }
+            if compareTakeID == id {
+                compareTakeID = nil
+                engine.voiceLab.clearPlaybackTakeB()
+            }
+            if selectedTakeID == id {
+                selectedTakeID = voiceLabTakes.first?.id
+                if let next = voiceLabTakes.first {
+                    loadTakeIntoPlaybackSlotA(next)
+                } else {
+                    engine.voiceLab.stopPlayback()
+                    voiceLabPlaying = false
+                }
+            }
+        } catch {
+            voiceLabStatusMessage = "Failed to delete take: \(error.localizedDescription)"
+        }
+    }
+
+    public func restoreDSPFromTake(_ take: VoiceLabTake, toChannelID id: String) {
+        guard let idx = channels.firstIndex(where: { $0.id == id }) else { return }
+        channels[idx].dsp = take.snapshot.dsp.settings
+        channels[idx].dsp.bypassAll = take.snapshot.dsp.bypassAll
+        channels[idx].voiceIsolationEnabled = take.snapshot.dsp.voiceIsolationEnabled
+        channels[idx].voiceIsolationStrength = take.snapshot.dsp.voiceIsolationStrength
+        activePresetName = take.snapshot.dsp.activePresetName
+        channelDidMutate(channels[idx])
+        voiceLabStatusMessage = "Restored DSP from '\(take.snapshot.label)'."
+    }
+
+    public func revealTakeInFinder(_ take: VoiceLabTake) {
+        NSWorkspace.shared.activateFileViewerSelecting([take.folderURL])
+    }
+
+    public func openRecordingsFolder() {
+        try? voiceLabStore.ensureDirectory()
+        NSWorkspace.shared.open(voiceLabStore.directory)
+    }
+
+    public func copyTakePath(_ take: VoiceLabTake) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(take.folderURL.path, forType: .string)
     }
 
     // MARK: - 24fps Isolated Lock-Free Meter Polling (pauses when window is hidden!)
@@ -417,12 +647,15 @@ public final class AppState: ObservableObject {
                 if self.isVoiceLabRecording {
                     self.voiceLabProgress = self.engine.voiceLab.recordProgress
                     if !self.engine.voiceLab.isRecording {
-                        self.voiceLabReport = self.engine.voiceLab.stopRecording()
-                        self.isVoiceLabRecording = false
+                        self.finishVoiceLabRecording()
                     }
                 }
-                if self.voiceLabPlaying && !self.engine.voiceLab.isPlaying {
-                    self.voiceLabPlaying = false
+                if self.voiceLabPlaying {
+                    self.voiceLabPlaybackProgress = self.engine.voiceLab.playbackProgress
+                    if !self.engine.voiceLab.isPlaying {
+                        self.voiceLabPlaying = false
+                        self.voiceLabPlaybackProgress = 0
+                    }
                 }
             }
         }
@@ -430,6 +663,18 @@ public final class AppState: ObservableObject {
 
     // MARK: - Persistence
     public func saveConfiguration() {
+        // Pull latest live AU/VST3 serialized plugin states before persisting config.json
+        for cIdx in channels.indices {
+            let liveStates = engine.capturePluginStates(forChannel: channels[cIdx].id)
+            guard !liveStates.isEmpty else { continue }
+            for sIdx in channels[cIdx].fxSlots.indices {
+                let slotID = channels[cIdx].fxSlots[sIdx].id
+                if let b64 = liveStates[slotID] {
+                    channels[cIdx].fxSlots[sIdx].stateBase64 = b64
+                }
+            }
+        }
+
         let cfg = AppConfiguration(
             channels: channels,
             monitorOutputUID: monitorOutputUID,
@@ -490,7 +735,78 @@ public final class AppState: ObservableObject {
             sem.wait()
             return result
         }
+
+        server.onGetVoiceLabRecordings = { [weak self] in
+            var result: [String: Any] = ["count": 0, "recordings": []]
+            let sem = DispatchSemaphore(value: 0)
+            DispatchQueue.main.async {
+                result = self?.buildVoiceLabListResponse() ?? ["count": 0, "recordings": []]
+                sem.signal()
+            }
+            sem.wait()
+            return result
+        }
+
+        server.onGetVoiceLabRecordingById = { [weak self] id in
+            var result: [String: Any]?
+            let sem = DispatchSemaphore(value: 0)
+            DispatchQueue.main.async {
+                result = self?.buildVoiceLabDetailResponse(id: id)
+                sem.signal()
+            }
+            sem.wait()
+            return result
+        }
         server.start()
+    }
+
+    private func buildVoiceLabListResponse() -> [String: Any] {
+        let takes = voiceLabStore.loadAllTakes()
+        let enc = JSONEncoder()
+        enc.dateEncodingStrategy = .iso8601
+        let iso = ISO8601DateFormatter()
+        let items: [[String: Any]] = takes.map { take in
+            let s = take.snapshot
+            let metricsObj = (try? enc.encode(s.metrics)).flatMap { try? JSONSerialization.jsonObject(with: $0) } ?? [:]
+            return [
+                "id": s.id,
+                "folderPath": take.folderURL.path,
+                "rawWavPath": take.rawWavURL.path,
+                "processedWavPath": take.processedWavURL.path,
+                "snapshotPath": take.snapshotURL.path,
+                "createdAt": iso.string(from: s.createdAt),
+                "label": s.label,
+                "notes": s.notes,
+                "durationSeconds": s.durationSeconds,
+                "presetName": s.dsp.activePresetName,
+                "pluginCount": s.plugins.count,
+                "voiceIsolationEnabled": s.dsp.voiceIsolationEnabled,
+                "metrics": metricsObj
+            ]
+        }
+        return [
+            "recordingsDir": voiceLabStore.directory.path,
+            "count": items.count,
+            "recordings": items
+        ]
+    }
+
+    private func buildVoiceLabDetailResponse(id: String) -> [String: Any]? {
+        guard let take = voiceLabStore.loadTake(id: id) else { return nil }
+        let enc = JSONEncoder()
+        enc.dateEncodingStrategy = .iso8601
+        guard let data = try? enc.encode(take.snapshot),
+              let snapObj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        return [
+            "id": take.id,
+            "folderPath": take.folderURL.path,
+            "rawWavPath": take.rawWavURL.path,
+            "processedWavPath": take.processedWavURL.path,
+            "snapshotPath": take.snapshotURL.path,
+            "snapshot": snapObj
+        ]
     }
 
     private func buildAPISnapshot() -> [String: Any] {
@@ -499,7 +815,11 @@ public final class AppState: ObservableObject {
         let statuses = engine.channelRuntimeStatuses()
         return [
             "app": "VoxCore",
-            "version": "1.0.0",
+            "version": VoxCoreStorage.appVersion,
+            "buildCommit": VoxCoreStorage.gitCommit,
+            "isDevBuild": VoxCoreStorage.isDevBuild,
+            "recordingsDir": voiceLabStore.directory.path,
+            "voiceLabTakeCount": voiceLabTakes.count,
             "activePreset": activePresetName,
             "presets": SM7BPresets.all.map { $0.name },
             "driverLoaded": driverLoaded,
@@ -690,6 +1010,10 @@ private struct LiveCPUPill: View {
 public struct MainConsoleView: View {
     @ObservedObject var state: AppState
 
+    public init(state: AppState) {
+        self.state = state
+    }
+
     public var body: some View {
         VStack(spacing: 0) {
             // Top Studio Telemetry Bar
@@ -698,7 +1022,7 @@ public struct MainConsoleView: View {
                     Image(systemName: "waveform.circle.fill")
                         .font(.system(size: 16, weight: .bold))
                         .foregroundColor(Theme.cyan)
-                    Text("VOXCORE")
+                    Text(VoxCoreStorage.isDevBuild ? "VOXCORE DEV" : "VOXCORE")
                         .font(.system(size: 13, weight: .heavy, design: .monospaced))
                         .foregroundColor(Theme.text0)
                 }
@@ -708,7 +1032,10 @@ public struct MainConsoleView: View {
                 telemetryPill("48 kHz", color: Theme.emerald)
                 telemetryPill(String(format: "%.1f ms", state.latencyMs), color: Theme.cyan)
                 LiveCPUPill(meters: state.meters)
-                telemetryPill(state.driverLoaded ? "HAL LIVE" : "HAL INSTALL", color: state.driverLoaded ? Theme.emerald : Theme.amber)
+                telemetryPill(
+                    state.driverStatus.needsUpdate ? "HAL UPDATE" : (state.driverLoaded ? "HAL LIVE" : "HAL INSTALL"),
+                    color: (state.driverLoaded && !state.driverStatus.needsUpdate) ? Theme.emerald : Theme.amber
+                )
                     .onTapGesture { state.showSettings = true }
 
                 Spacer()
@@ -841,53 +1168,5 @@ public struct MainConsoleView: View {
             .padding(.vertical, 2)
             .background(color.opacity(0.13))
             .cornerRadius(4)
-    }
-}
-
-@main
-struct VoxCoreApplication: App {
-    @StateObject private var state = AppState()
-
-    var body: some Scene {
-        WindowGroup("VoxCore") {
-            MainConsoleView(state: state)
-        }
-        .windowStyle(.titleBar)
-        .defaultSize(width: 1160, height: 760)
-
-        MenuBarExtra {
-            if let mic = state.channels.first {
-                Button(mic.mutedMicFX ? "Unmute SM7B MicFX" : "Mute SM7B MicFX") {
-                    var updated = mic
-                    updated.mutedMicFX.toggle()
-                    state.channelDidMutate(updated)
-                }
-                Button(mic.voiceIsolationEnabled ? "Disable Voice Isolation (ANE)" : "Enable Voice Isolation (ANE)") {
-                    var updated = mic
-                    updated.voiceIsolationEnabled.toggle()
-                    state.channelDidMutate(updated)
-                }
-                Divider()
-                Menu("SM7B Preset (\(state.activePresetName))") {
-                    ForEach(SM7BPresets.all) { p in
-                        Button(p.name) { state.applyPreset(p, toChannelID: mic.id) }
-                    }
-                }
-            }
-            Divider()
-            Button("Show VoxCore Console") {
-                NSApp.activate(ignoringOtherApps: true)
-                for w in NSApp.windows where w.title == "VoxCore" || w.isVisible {
-                    w.makeKeyAndOrderFront(nil)
-                }
-            }
-            Button("Quit VoxCore") {
-                state.engine.stopAll()
-                NSApp.terminate(nil)
-            }
-        } label: {
-            let muted = state.channels.first?.mutedMicFX ?? false
-            Image(systemName: muted ? "mic.slash.fill" : "waveform")
-        }
     }
 }

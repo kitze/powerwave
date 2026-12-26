@@ -2,12 +2,60 @@ import SwiftUI
 
 private final class SettingsUIState: ObservableObject {
     @Published var driverStatusMessage: String? = nil
+    @Published var devImportMessage: String? = nil
+    @Published var showUninstallConfirm: Bool = false
 }
 
 public struct SettingsSheet: View {
     @ObservedObject var state: AppState
     @Environment(\.dismiss) private var dismiss
     @StateObject private var ui = SettingsUIState()
+
+    private var driverBadge: String {
+        switch state.driverStatus {
+        case .upToDate: return "LIVE"
+        case .updateAvailable: return "UPDATE"
+        case .installedNotLoaded: return "RELOAD"
+        case .notInstalled: return "NOT INSTALLED"
+        }
+    }
+
+    private var driverIsUpToDate: Bool {
+        if case .upToDate = state.driverStatus { return true }
+        return false
+    }
+
+    private var driverAccent: Color {
+        switch state.driverStatus {
+        case .upToDate: return Theme.emerald
+        case .updateAvailable, .installedNotLoaded, .notInstalled: return Theme.amber
+        }
+    }
+
+    private var driverActionTitle: String {
+        switch state.driverStatus {
+        case .updateAvailable: return "Update Driver"
+        case .notInstalled: return "Install Driver"
+        case .installedNotLoaded: return "Reload Driver"
+        case .upToDate: return "Reinstall"
+        }
+    }
+
+    private var driverVersionLine: String {
+        switch state.driverStatus {
+        case .upToDate(let v):
+            return "Installed v\(v.display) — CoreAudio HAL live (VoxCore MicFX & VoxCore Stream)."
+        case .updateAvailable(let inst, let bundled):
+            return "Update available: installed v\(inst.display) → bundled v\(bundled.display)."
+        case .installedNotLoaded(let v):
+            return "Installed v\(v.display) on disk, not loaded in coreaudiod yet."
+        case .notInstalled(let bundled):
+            if let b = bundled {
+                return "Not installed. Bundled driver v\(b.display) ready to install into /Library/Audio/Plug-Ins/HAL/."
+            }
+            return "Install VoxCoreAudio.driver into /Library/Audio/Plug-Ins/HAL/ to expose virtual devices."
+        }
+    }
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -64,14 +112,12 @@ public struct SettingsSheet: View {
             // Virtual Audio HAL Driver Installer
             ModuleCard(
                 title: "VIRTUAL AUDIO DRIVER (VoxCore MicFX & VoxCore Stream)",
-                accent: state.driverLoaded ? Theme.emerald : Theme.amber,
-                badge: state.driverLoaded ? "LIVE" : "NOT INSTALLED"
+                accent: driverAccent,
+                badge: driverBadge
             ) {
-                HStack {
+                HStack(alignment: .top, spacing: 10) {
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(state.driverLoaded
-                             ? "CoreAudio HAL driver loaded. Select 'VoxCore MicFX' as mic in Discord, Zoom, Riverside, OBS, or macOS Sound."
-                             : "Install VoxCoreAudio.driver into /Library/Audio/Plug-Ins/HAL/ to expose system-wide virtual mic & stream devices.")
+                        Text(driverVersionLine)
                             .font(.system(size: 11))
                             .foregroundColor(Theme.text1)
                         if let msg = ui.driverStatusMessage {
@@ -81,22 +127,33 @@ public struct SettingsSheet: View {
                         }
                     }
                     Spacer()
-                    Button(state.driverLoaded ? "Reinstall Driver" : "Install Driver") {
-                        let res = DriverInstaller.installDriverPrivileged()
-                        ui.driverStatusMessage = res.message
-                        if res.ok {
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                                state.refreshDevicesAndReconnect()
-                            }
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) {
-                                state.refreshDevices()
-                                state.startEngine(forceRestart: false)
+                    VStack(alignment: .trailing, spacing: 6) {
+                        Button(driverActionTitle) {
+                            let res = DriverInstaller.installDriverPrivileged()
+                            ui.driverStatusMessage = res.message
+                            if res.ok {
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                                    state.refreshDevicesAndReconnect()
+                                }
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) {
+                                    state.refreshDevices()
+                                    state.startEngine(forceRestart: false)
+                                }
                             }
                         }
+                        .buttonStyle(.borderedProminent)
+                        .tint(driverIsUpToDate ? Theme.bg3 : driverAccent)
+                        .controlSize(.small)
+
+                        if DriverInstaller.isDriverInstalledOnDisk {
+                            Button("Uninstall") {
+                                ui.showUninstallConfirm = true
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(Theme.coral)
+                            .controlSize(.mini)
+                        }
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(state.driverLoaded ? Theme.bg3 : Theme.emerald)
-                    .controlSize(.small)
                 }
             }
 
@@ -111,7 +168,7 @@ public struct SettingsSheet: View {
                         Text("Freedeck .sdPlugin: \(DriverInstaller.isFreedeckPluginInstalled ? "Installed in ~/Library/Application Support/Freedeck/Plugins" : "Not found")")
                             .font(.system(size: 11))
                             .foregroundColor(Theme.text1)
-                        Text("Connected WebSocket clients: \(state.wsClientsCount)")
+                        Text("Connected WebSocket clients: \(state.wsClientsCount) · Version \(VoxCoreStorage.appVersion) (\(String(VoxCoreStorage.gitCommit.prefix(7))))")
                             .font(Theme.mono10)
                             .foregroundColor(Theme.text2)
                     }
@@ -123,9 +180,47 @@ public struct SettingsSheet: View {
                     .controlSize(.small)
                 }
             }
+
+            if VoxCoreStorage.isDevBuild {
+                ModuleCard(title: "DEV NAMESPACE", accent: Theme.amber, badge: "PORT \(state.apiPort)") {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(state.dataDirectory.path)
+                                .font(Theme.mono10)
+                                .foregroundColor(Theme.text2)
+                                .lineLimit(1)
+                            if let msg = ui.devImportMessage {
+                                Text(msg)
+                                    .font(Theme.mono10)
+                                    .foregroundColor(Theme.emerald)
+                            }
+                        }
+                        Spacer()
+                        Button("Import Stable Config") {
+                            ui.devImportMessage = state.importStableConfigIfDev()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+            }
         }
         .padding(16)
-        .frame(width: 560)
+        .frame(width: 580)
         .background(Theme.bg1)
+        .alert("Uninstall VoxCore Audio Driver?", isPresented: $ui.showUninstallConfirm) {
+            Button("Cancel", role: .cancel) {}
+            Button("Uninstall", role: .destructive) {
+                let res = DriverInstaller.uninstallDriverPrivileged()
+                ui.driverStatusMessage = res.message
+                if res.ok {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                        state.refreshDevicesAndReconnect()
+                    }
+                }
+            }
+        } message: {
+            Text("Removes /Library/Audio/Plug-Ins/HAL/VoxCoreAudio.driver and restarts coreaudiod. VoxCore MicFX and VoxCore Stream will disappear until reinstalled.")
+        }
     }
 }

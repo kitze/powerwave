@@ -19,7 +19,7 @@ Ultra-low-latency native macOS Wave Link alternative built with **Swift 6 + Lock
   - Taps individual apps (`Spotify`, `Freedeck`, `Chrome`, `Discord`, etc.) by `bundleIDs` with `isProcessRestoreEnabled = true` and `.mutedWhenTapped`.
 - **Custom CoreAudio HAL Virtual Audio Driver (`driver/VoxCoreAudioDriver.c`)**:
   - Full-duplex in-`coreaudiod` loopback devices: **`VoxCore MicFX`** and **`VoxCore Stream`**.
-  - Install with 1 click inside **Settings → Install Driver** or run `./scripts/install-driver.sh`.
+  - Install with 1 click inside **Settings → Install Driver** or run `./Scripts/install-driver.sh`.
 - **Freedeck Plugin (`freedeck-plugin/com.kitze.voxcore.sdPlugin`)**:
   - Installed automatically to `~/Library/Application Support/Freedeck/Plugins/com.kitze.voxcore.sdPlugin`.
   - Connects live over WebSocket (`ws://127.0.0.1:48955`) with dynamic SVG keypad icons and Stream Deck+ touch-strip dials.
@@ -27,7 +27,7 @@ Ultra-low-latency native macOS Wave Link alternative built with **Swift 6 + Lock
 ## Build & Install
 
 ```bash
-./scripts/build-all.sh
-./scripts/install-driver.sh   # optional 1-time sudo to expose VoxCore MicFX & VoxCore Stream
-open /Applications/VoxCore.app
+./Scripts/build-all.sh
+./Scripts/install-driver.sh   # optional 1-time sudo to expose VoxCore MicFX & VoxCore Stream
+./Scripts/install-mbp.sh build/release/VoxCore-1.1.0-mac-arm64.zip
 ```

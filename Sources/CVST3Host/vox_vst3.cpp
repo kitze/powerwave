@@ -8,6 +8,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <vector>
+#include <algorithm>
 
 namespace vst3 {
 
@@ -136,6 +138,24 @@ struct IPlugView : public FUnknown {
     virtual tresult checkSizeConstraint(ViewRect *rect) = 0;
 };
 
+struct IBStream : public FUnknown {
+    virtual tresult read(void *buffer, int32 numBytes, int32 *numBytesRead = nullptr) = 0;
+    virtual tresult write(void *buffer, int32 numBytes, int32 *numBytesWritten = nullptr) = 0;
+    virtual tresult seek(int64 pos, int32 mode, int64 *result = nullptr) = 0;
+    virtual tresult tell(int64 *pos) = 0;
+};
+
+struct ParameterInfo {
+    uint32 id;
+    char16 title[128];
+    char16 shortTitle[128];
+    char16 units[128];
+    int32 stepCount;
+    double defaultNormalizedValue;
+    int32 unitId;
+    int32 flags;
+};
+
 struct IEditController : public IPluginBase {
     virtual tresult setComponentState(void *state) = 0;
     virtual tresult setState(void *state) = 0;
@@ -170,10 +190,106 @@ static const TUID IID_IEditController = {
     (int8_t)0x77,(int8_t)0x42,(int8_t)0x44,(int8_t)0x8D,
     (int8_t)0xA8,(int8_t)0x74,(int8_t)0xAA,(int8_t)0xCC,(int8_t)0x97,(int8_t)0x9C,(int8_t)0x75,(int8_t)0x9E
 };
+static const TUID IID_IBStream = {
+    (int8_t)0xC3,(int8_t)0xBF,(int8_t)0x6E,(int8_t)0xA2,
+    (int8_t)0x30,(int8_t)0x99,(int8_t)0x47,(int8_t)0x52,
+    (int8_t)0x9B,(int8_t)0x6B,(int8_t)0xF9,(int8_t)0x90,
+    (int8_t)0x1E,(int8_t)0xE3,(int8_t)0x3E,(int8_t)0x9B
+};
 static const TUID IID_FUnknown = {
     0x00,0x00,0x00,0x00, 0x00,0x00,0x00,0x00,
     (int8_t)0xC0,0x00,0x00,0x00, 0x00,0x00,0x00,0x46
 };
+
+class MemoryBStream : public IBStream {
+public:
+    std::vector<uint8_t> data;
+    int64 pos = 0;
+    uint32 refs = 1;
+
+    MemoryBStream() = default;
+    MemoryBStream(const uint8_t *src, size_t len) : data(src, src + len), pos(0) {}
+
+    tresult queryInterface(const TUID _iid, void **obj) override {
+        if (memcmp(_iid, IID_FUnknown, 16) == 0 || memcmp(_iid, IID_IBStream, 16) == 0) {
+            *obj = static_cast<IBStream *>(this);
+            addRef();
+            return kResultOk;
+        }
+        *obj = nullptr;
+        return -1;
+    }
+    uint32 addRef() override { return ++refs; }
+    uint32 release() override { return refs > 0 ? --refs : 0; }
+
+    tresult read(void *buffer, int32 numBytes, int32 *numBytesRead) override {
+        if (!buffer || numBytes < 0) return -1;
+        int64 avail = static_cast<int64>(data.size()) - pos;
+        if (avail <= 0) {
+            if (numBytesRead) *numBytesRead = 0;
+            return kResultOk;
+        }
+        int32 toRead = static_cast<int32>(std::min<int64>(avail, numBytes));
+        memcpy(buffer, data.data() + pos, static_cast<size_t>(toRead));
+        pos += toRead;
+        if (numBytesRead) *numBytesRead = toRead;
+        return kResultOk;
+    }
+
+    tresult write(void *buffer, int32 numBytes, int32 *numBytesWritten) override {
+        if (!buffer || numBytes < 0) return -1;
+        if (numBytes == 0) {
+            if (numBytesWritten) *numBytesWritten = 0;
+            return kResultOk;
+        }
+        size_t endPos = static_cast<size_t>(pos) + static_cast<size_t>(numBytes);
+        if (endPos > data.size()) data.resize(endPos);
+        memcpy(data.data() + pos, buffer, static_cast<size_t>(numBytes));
+        pos = static_cast<int64>(endPos);
+        if (numBytesWritten) *numBytesWritten = numBytes;
+        return kResultOk;
+    }
+
+    tresult seek(int64 offset, int32 mode, int64 *result) override {
+        int64 target = pos;
+        if (mode == 0) target = offset;                                     // kIBSeekSet
+        else if (mode == 1) target = pos + offset;                          // kIBSeekCur
+        else if (mode == 2) target = static_cast<int64>(data.size()) + offset; // kIBSeekEnd
+        else return -1;
+        if (target < 0) target = 0;
+        pos = target;
+        if (result) *result = pos;
+        return kResultOk;
+    }
+
+    tresult tell(int64 *outPos) override {
+        if (!outPos) return -1;
+        *outPos = pos;
+        return kResultOk;
+    }
+};
+
+static void utf16_to_utf8(const char16 *src, int max_units, char *dst, size_t dst_cap) {
+    if (!dst || dst_cap == 0) return;
+    size_t out = 0;
+    for (int i = 0; i < max_units && src[i] != 0; i++) {
+        uint32_t cp = static_cast<uint32_t>(src[i]);
+        if (cp < 0x80) {
+            if (out + 1 >= dst_cap) break;
+            dst[out++] = static_cast<char>(cp);
+        } else if (cp < 0x800) {
+            if (out + 2 >= dst_cap) break;
+            dst[out++] = static_cast<char>(0xC0 | (cp >> 6));
+            dst[out++] = static_cast<char>(0x80 | (cp & 0x3F));
+        } else {
+            if (out + 3 >= dst_cap) break;
+            dst[out++] = static_cast<char>(0xE0 | (cp >> 12));
+            dst[out++] = static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+            dst[out++] = static_cast<char>(0x80 | (cp & 0x3F));
+        }
+    }
+    dst[out] = '\0';
+}
 
 struct MinimalHostContext : public FUnknown {
     uint32 refs = 1;
@@ -389,6 +505,86 @@ extern "C" void vox_vst3_process(VoxVST3Instance *inst, float *left, float *righ
     data.inputs = &inBus;
     data.outputs = &outBus;
     inst->processor->process(data);
+}
+
+static bool copy_stream_to_malloc(const vst3::MemoryBStream &stream, uint8_t **out_data, size_t *out_len) {
+    if (!out_data || !out_len || stream.data.empty()) return false;
+    uint8_t *buf = static_cast<uint8_t *>(malloc(stream.data.size()));
+    if (!buf) return false;
+    memcpy(buf, stream.data.data(), stream.data.size());
+    *out_data = buf;
+    *out_len = stream.data.size();
+    return true;
+}
+
+extern "C" bool vox_vst3_get_component_state(VoxVST3Instance *inst, uint8_t **out_data, size_t *out_len) {
+    if (!inst || !inst->component || !out_data || !out_len) return false;
+    *out_data = nullptr;
+    *out_len = 0;
+    vst3::MemoryBStream stream;
+    if (inst->component->getState(&stream) != vst3::kResultOk) return false;
+    return copy_stream_to_malloc(stream, out_data, out_len);
+}
+
+extern "C" bool vox_vst3_get_controller_state(VoxVST3Instance *inst, uint8_t **out_data, size_t *out_len) {
+    if (!inst || !inst->controller || !out_data || !out_len) return false;
+    *out_data = nullptr;
+    *out_len = 0;
+    vst3::MemoryBStream stream;
+    if (inst->controller->getState(&stream) != vst3::kResultOk) return false;
+    return copy_stream_to_malloc(stream, out_data, out_len);
+}
+
+extern "C" bool vox_vst3_set_state(VoxVST3Instance *inst,
+                                   const uint8_t *comp_data, size_t comp_len,
+                                   const uint8_t *ctrl_data, size_t ctrl_len) {
+    if (!inst || !inst->component) return false;
+    bool anyOk = false;
+    if (comp_data && comp_len > 0) {
+        vst3::MemoryBStream compStream(comp_data, comp_len);
+        if (inst->component->setState(&compStream) == vst3::kResultOk) {
+            anyOk = true;
+        }
+        if (inst->controller) {
+            compStream.seek(0, 0, nullptr);
+            inst->controller->setComponentState(&compStream);
+        }
+    }
+    if (inst->controller && ctrl_data && ctrl_len > 0) {
+        vst3::MemoryBStream ctrlStream(ctrl_data, ctrl_len);
+        if (inst->controller->setState(&ctrlStream) == vst3::kResultOk) {
+            anyOk = true;
+        }
+    }
+    return anyOk;
+}
+
+extern "C" void vox_vst3_free_buffer(uint8_t *ptr) {
+    if (ptr) free(ptr);
+}
+
+extern "C" int vox_vst3_get_parameter_count(VoxVST3Instance *inst) {
+    if (!inst || !inst->controller) return 0;
+    int32_t count = inst->controller->getParameterCount();
+    return count > 0 ? static_cast<int>(count) : 0;
+}
+
+extern "C" bool vox_vst3_get_parameter(VoxVST3Instance *inst,
+                                       int index,
+                                       uint32_t *out_id,
+                                       char *out_title,
+                                       size_t title_cap,
+                                       double *out_normalized) {
+    if (!inst || !inst->controller || index < 0) return false;
+    if (index >= inst->controller->getParameterCount()) return false;
+    vst3::ParameterInfo info{};
+    if (inst->controller->getParameterInfo(index, &info) != vst3::kResultOk) return false;
+    if (out_id) *out_id = info.id;
+    if (out_title && title_cap > 0) {
+        vst3::utf16_to_utf8(info.title, 128, out_title, title_cap);
+    }
+    if (out_normalized) *out_normalized = inst->controller->getParamNormalized(info.id);
+    return true;
 }
 
 extern "C" bool vox_vst3_attach_view(VoxVST3Instance *inst, void *nsview_ptr, int *out_width, int *out_height) {
