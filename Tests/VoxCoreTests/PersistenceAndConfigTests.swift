@@ -478,4 +478,93 @@ final class PersistenceAndConfigTests: XCTestCase {
         XCTAssertTrue(diag.contains("v1.4.1 live"))
         XCTAssertFalse(diag.contains("gl_intake_"))
     }
+
+    func testMixerSplitLayoutWholeLaneMath() {
+        XCTAssertEqual(MixerSplitLayout.fitWidth(for: 4), 586, accuracy: 0.01)
+        XCTAssertEqual(MixerSplitLayout.autoDeckWidth(windowWidth: 1080, laneCount: 4), 586, accuracy: 0.01)
+        XCTAssertEqual(MixerSplitLayout.visibleLaneCount(deckWidth: 586, laneCount: 4), 4)
+        XCTAssertEqual(MixerSplitLayout.laneWidth(deckWidth: 586, laneCount: 4), 138, accuracy: 0.01)
+
+        // 8 lanes at 1080 caps to 4 full lanes (leaving >=440 workspace + 1 divider)
+        XCTAssertEqual(MixerSplitLayout.autoDeckWidth(windowWidth: 1080, laneCount: 8), 586, accuracy: 0.01)
+        XCTAssertEqual(MixerSplitLayout.visibleLaneCount(deckWidth: 586, laneCount: 8), 4)
+
+        // Snapping within 10pt of fit(n)
+        XCTAssertEqual(MixerSplitLayout.snapDeckWidth(580, windowWidth: 1080, laneCount: 4), 586, accuracy: 0.01)
+        XCTAssertEqual(MixerSplitLayout.snapDeckWidth(448, windowWidth: 1080, laneCount: 4), 442, accuracy: 0.01)
+        XCTAssertEqual(MixerSplitLayout.snapDeckWidth(380, windowWidth: 1080, laneCount: 4), 380, accuracy: 0.01)
+
+        // 1 lane still keeps minimum 298pt deck width
+        XCTAssertEqual(MixerSplitLayout.autoDeckWidth(windowWidth: 1080, laneCount: 1), 298, accuracy: 0.01)
+        XCTAssertGreaterThanOrEqual(1080 - MixerSplitLayout.dividerWidth - MixerSplitLayout.autoDeckWidth(windowWidth: 1080, laneCount: 8), 440)
+    }
+
+    func testChannelModelRackBypassAndPresetCodableMigration() throws {
+        // Legacy JSON without rackBypassed / presetName migrates cleanly
+        let legacyJSON = """
+        {
+          "id": "app-legacy",
+          "name": "Spotify",
+          "kind": { "appTap": { "bundleID": "com.spotify.client", "appName": "Spotify" } },
+          "sfSymbol": "music.note",
+          "accentHex": "#78B6FF"
+        }
+        """.data(using: .utf8)!
+        let migrated = try JSONDecoder().decode(ChannelModel.self, from: legacyJSON)
+        XCTAssertFalse(migrated.rackBypassed)
+        XCTAssertNil(migrated.presetName)
+        XCTAssertFalse(migrated.isPassThrough)
+
+        var ch = migrated
+        ch.rackBypassed = true
+        ch.presetName = "Podcast Clean"
+        ch.fxSlots = [
+            FXSlotModel(id: "s1", plugin: PluginScanner.appleSoundIsolationPlugin(), bypassed: false)
+        ]
+        ch.dsp.bypassAll = true
+        ch.voiceIsolationEnabled = false
+        XCTAssertTrue(ch.isPassThrough, "All three sections inactive -> Pass-Through")
+
+        let data = try JSONEncoder().encode(ch)
+        let roundTripped = try JSONDecoder().decode(ChannelModel.self, from: data)
+        XCTAssertTrue(roundTripped.rackBypassed)
+        XCTAssertEqual(roundTripped.presetName, "Podcast Clean")
+        XCTAssertEqual(roundTripped.fxSlots.first?.bypassed, false, "Individual slot bypass must survive rack bypass")
+    }
+
+    @MainActor
+    func testVoiceLabApplyAuditionAlwaysTargetsHardwareMic() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("voxcore-lab-apply-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+
+        let state = AppState(dataDirectoryOverride: tmp, startEngineAndServer: false)
+        let appChannel = try XCTUnwrap(state.channels.first(where: { !$0.kind.isHardware }))
+        let micChannel = try XCTUnwrap(state.channels.first(where: { $0.kind.isHardware }))
+        let originalAppBypass = appChannel.dsp.bypassAll
+        let originalAppGain = appChannel.dsp.inputGainDb
+        let originalMicGain = micChannel.dsp.inputGainDb
+        let originalMicFader = micChannel.monitorVolume
+
+        state.selectedChannelID = appChannel.id
+        var testDSP = SM7BPresets.all[1].dsp
+        testDSP.inputGainDb = 9.5
+        state.updateAuditionDSP(testDSP)
+
+        // Calling apply with an App Group ID MUST target hardware mic and leave App Group untouched
+        state.applyAuditionToLiveMic(channelID: appChannel.id)
+        let updatedApp = try XCTUnwrap(state.channels.first(where: { $0.id == appChannel.id }))
+        let updatedMic = try XCTUnwrap(state.channels.first(where: { $0.id == micChannel.id }))
+        XCTAssertEqual(updatedApp.dsp.bypassAll, originalAppBypass)
+        XCTAssertEqual(updatedApp.dsp.inputGainDb, originalAppGain, accuracy: 0.001)
+        XCTAssertEqual(updatedMic.dsp.inputGainDb, 9.5, accuracy: 0.001)
+        XCTAssertEqual(updatedMic.monitorVolume, originalMicFader, accuracy: 0.001)
+
+        // Undo reverts mic back cleanly
+        XCTAssertTrue(state.canUndoLiveMicApply)
+        state.undoApplyAuditionToLiveMic()
+        let revertedMic = try XCTUnwrap(state.channels.first(where: { $0.id == micChannel.id }))
+        XCTAssertEqual(revertedMic.dsp.inputGainDb, originalMicGain, accuracy: 0.001)
+    }
 }

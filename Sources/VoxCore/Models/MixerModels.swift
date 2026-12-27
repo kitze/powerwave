@@ -337,6 +337,8 @@ public struct ChannelModel: Codable, Identifiable, Equatable {
     public var voiceIsolationStrength: Float = 0.65
 
     public var dsp: DSPSettingsModel = DSPSettingsModel()
+    public var rackBypassed: Bool = false
+    public var presetName: String? = nil
     public var fxSlots: [FXSlotModel] = []
 
     public init(
@@ -363,7 +365,7 @@ public struct ChannelModel: Codable, Identifiable, Equatable {
         case monitorVolume, streamVolume, micFXVolume, linkMonitorStream, linkOffsetDb
         case mutedMonitor, mutedStream, mutedMicFX, solo, monitorTapMode, micProfileID, interfaceProfileID
         case voiceIsolationEnabled, voiceIsolationStrength
-        case dsp, fxSlots
+        case dsp, rackBypassed, presetName, fxSlots
     }
 
     public init(from decoder: Decoder) throws {
@@ -402,7 +404,14 @@ public struct ChannelModel: Codable, Identifiable, Equatable {
         voiceIsolationEnabled = try c.decodeIfPresent(Bool.self, forKey: .voiceIsolationEnabled) ?? false
         voiceIsolationStrength = try c.decodeIfPresent(Float.self, forKey: .voiceIsolationStrength) ?? 0.65
         dsp = try c.decodeIfPresent(DSPSettingsModel.self, forKey: .dsp) ?? DSPSettingsModel()
+        rackBypassed = try c.decodeIfPresent(Bool.self, forKey: .rackBypassed) ?? false
+        presetName = try c.decodeIfPresent(String.self, forKey: .presetName)
         fxSlots = try c.decodeIfPresent([FXSlotModel].self, forKey: .fxSlots) ?? []
+    }
+
+    public var isPassThrough: Bool {
+        let pluginsInactive = fxSlots.isEmpty || rackBypassed || fxSlots.allSatisfy(\.bypassed)
+        return dsp.bypassAll && !voiceIsolationEnabled && pluginsInactive
     }
 
     public static let minActiveGainDb: Float = -60.0
@@ -662,5 +671,62 @@ public struct AppConfiguration: Codable {
         activePresetName = try c.decode(String.self, forKey: .activePresetName)
         customPresets = try c.decodeIfPresent([VoicePreset].self, forKey: .customPresets) ?? []
         preferences = try c.decodeIfPresent(AppPreferences.self, forKey: .preferences) ?? AppPreferences()
+    }
+}
+
+public enum MixerSplitLayout {
+    public static let minDeckWidth: CGFloat = 298
+    public static let minWorkspaceWidth: CGFloat = 440
+    public static let dividerWidth: CGFloat = 1
+    public static let laneStride: CGFloat = 144 // 138 base + 6 gap
+    public static let maxLaneStride: CGFloat = 166 // 160 max + 6 gap
+    public static let horizontalPadding: CGFloat = 10 // 8 side insets minus one gap pair
+
+    public static func fitWidth(for lanes: Int) -> CGFloat {
+        CGFloat(max(1, lanes)) * laneStride + horizontalPadding
+    }
+
+    public static func deckBounds(windowWidth: CGFloat, laneCount: Int) -> ClosedRange<CGFloat> {
+        let n = max(1, laneCount)
+        let maxForWindow = windowWidth - (minWorkspaceWidth + dividerWidth)
+        let maxForLanes = max(minDeckWidth, CGFloat(n) * maxLaneStride + horizontalPadding)
+        let upper = max(minDeckWidth, min(maxForWindow, maxForLanes))
+        return minDeckWidth...upper
+    }
+
+    public static func autoDeckWidth(windowWidth: CGFloat, laneCount: Int) -> CGFloat {
+        let bounds = deckBounds(windowWidth: windowWidth, laneCount: laneCount)
+        let targetLanes = max(2, laneCount)
+        let fittingLanes = Int(floor((bounds.upperBound - horizontalPadding) / laneStride))
+        let count = max(2, min(targetLanes, max(2, fittingLanes)))
+        return min(bounds.upperBound, max(bounds.lowerBound, fitWidth(for: count)))
+    }
+
+    public static func snapDeckWidth(_ raw: CGFloat, windowWidth: CGFloat, laneCount: Int, tolerance: CGFloat = 10) -> CGFloat {
+        let bounds = deckBounds(windowWidth: windowWidth, laneCount: laneCount)
+        let clamped = min(bounds.upperBound, max(bounds.lowerBound, raw))
+        var best: CGFloat? = nil
+        var bestDist = tolerance + 0.001
+        for k in 1...max(1, laneCount) {
+            let candidate = fitWidth(for: k)
+            guard bounds.contains(candidate) else { continue }
+            let d = abs(clamped - candidate)
+            if d <= tolerance && d < bestDist {
+                best = candidate
+                bestDist = d
+            }
+        }
+        return best ?? clamped
+    }
+
+    public static func visibleLaneCount(deckWidth: CGFloat, laneCount: Int) -> Int {
+        let raw = Int(floor((deckWidth - horizontalPadding) / laneStride))
+        return max(1, min(max(1, laneCount), raw))
+    }
+
+    public static func laneWidth(deckWidth: CGFloat, laneCount: Int) -> CGFloat {
+        let k = visibleLaneCount(deckWidth: deckWidth, laneCount: laneCount)
+        let ideal = (deckWidth - horizontalPadding) / CGFloat(k) - 6
+        return min(160, max(132, ideal))
     }
 }

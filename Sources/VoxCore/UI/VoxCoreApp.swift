@@ -82,6 +82,10 @@ public final class VoiceLabTelemetry: ObservableObject {
     @Published public var playbackProgress: Double = 0
     @Published public var auditionPeakDb: Float = -96
     @Published public var auditionLufs: Float = -70
+    @Published public var auditionGateGR: Float = 0
+    @Published public var auditionDeesserGR: Float = 0
+    @Published public var auditionCompGR: Float = 0
+    @Published public var auditionLimiterGR: Float = 0
 }
 
 private struct LiveMicUndoSnapshot {
@@ -170,7 +174,9 @@ public final class AppState: ObservableObject {
     @Published public var voiceLabAuditionDSP: DSPSettingsModel = SM7BPresets.all[0].dsp
     @Published public var voiceLabAuditionANEEnabled: Bool = false
     @Published public var voiceLabAuditionANEStrength: Float = 0.65
+    @Published public var voiceLabAuditionANERendering: Bool = false
     @Published public var voiceLabAuditionANEUnavailable: Bool = false
+    @Published public var selectedEQBandIndex: Int = 0
     @Published public var voiceLabLoopEnabled: Bool = true
     @Published public var voiceLabLoopStart: Double = 0.0
     @Published public var voiceLabLoopEnd: Double = 1.0
@@ -196,6 +202,7 @@ public final class AppState: ObservableObject {
     private var cachedTakeARawL: [Float] = []
     private var cachedTakeARawR: [Float] = []
     private var cachedTakeASampleRate: Double = 48000
+    private var cachedANEKey: String? = nil
     private var liveMicUndoSnapshot: LiveMicUndoSnapshot? = nil
     private var pendingForceReconnect: Bool = false
     private let configURL: URL
@@ -350,6 +357,7 @@ public final class AppState: ObservableObject {
             interfaceProfileID: "focusrite-scarlett-4i4-3rd"
         )
         mic.dsp = crisp.dsp
+        mic.presetName = crisp.name
         mic.voiceIsolationEnabled = true
         mic.voiceIsolationStrength = 0.896
         mic.monitorTapMode = .dspOnly
@@ -554,7 +562,14 @@ public final class AppState: ObservableObject {
                 monitorTapMode: ch.monitorTapMode
             )
             customPresets[existingIdx] = updated
-            activePresetName = updated.name
+            if let cIdx = channels.firstIndex(where: { $0.id == channelID }) {
+                channels[cIdx].presetName = updated.name
+                if channels[cIdx].kind.isHardware {
+                    activePresetName = updated.name
+                }
+            } else {
+                activePresetName = updated.name
+            }
             saveConfiguration()
             return updated
         }
@@ -570,7 +585,14 @@ public final class AppState: ObservableObject {
             monitorTapMode: ch.monitorTapMode
         )
         customPresets.append(preset)
-        activePresetName = preset.name
+        if let cIdx = channels.firstIndex(where: { $0.id == channelID }) {
+            channels[cIdx].presetName = preset.name
+            if channels[cIdx].kind.isHardware {
+                activePresetName = preset.name
+            }
+        } else {
+            activePresetName = preset.name
+        }
         saveConfiguration()
         return preset
     }
@@ -944,12 +966,30 @@ public final class AppState: ObservableObject {
     public func applyPreset(_ preset: VoicePreset, toChannelID id: String) {
         guard let idx = channels.firstIndex(where: { $0.id == id }) else { return }
         channels[idx].dsp = preset.dsp
+        channels[idx].presetName = preset.name
         channels[idx].voiceIsolationEnabled = preset.voiceIsolation
         channels[idx].voiceIsolationStrength = preset.voiceIsolationStrength
         if let tap = preset.monitorTapMode {
             channels[idx].monitorTapMode = tap
         }
-        activePresetName = preset.name
+        if channels[idx].kind.isHardware {
+            activePresetName = preset.name
+        }
+        channelDidMutate(channels[idx])
+    }
+
+    public func renameChannel(_ id: String, to newName: String) {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let idx = channels.firstIndex(where: { $0.id == id }) else { return }
+        channels[idx].name = trimmed
+        channelDidMutate(channels[idx])
+    }
+
+    public func resetChannelFaders(_ id: String) {
+        guard let idx = channels.firstIndex(where: { $0.id == id }) else { return }
+        channels[idx].setVolumeIndependent(1.0, for: .monitor)
+        channels[idx].setVolumeIndependent(1.0, for: .stream)
+        channels[idx].linkOffsetDb = 0.0
         channelDidMutate(channels[idx])
     }
 
@@ -1155,11 +1195,11 @@ public final class AppState: ObservableObject {
     }
 
     // MARK: - Voice Lab
-    private func primaryHardwareChannel() -> ChannelModel? {
+    public func primaryHardwareChannel() -> ChannelModel? {
         if let sel = channels.first(where: { $0.id == selectedChannelID && $0.kind.isHardware }) {
             return sel
         }
-        return channels.first(where: { $0.kind.isHardware }) ?? channels.first
+        return channels.first(where: { $0.kind.isHardware })
     }
 
     public func toggleVoiceLabRecord() {
@@ -1416,31 +1456,46 @@ public final class AppState: ObservableObject {
 
         if !aneEnabled {
             auditionANETask?.cancel()
+            voiceLabAuditionANERendering = false
             voiceLabAuditionANEUnavailable = false
+            cachedANEKey = nil
             engine.voiceLab.setAuditionIsolatedRaw(left: nil, right: nil)
         } else if runANEPass {
-            auditionANETask?.cancel()
-            auditionANETask = Task { [weak self] in
-                let isoOut = await VoiceLabAuditionRenderer.renderVoiceIsolationPass(
-                    rawL: rawL, rawR: rawR, sampleRate: sr, strength: aneStrength
-                )
-                guard !Task.isCancelled, let self = self else { return }
-                await MainActor.run {
-                    if let iso = isoOut {
-                        self.voiceLabAuditionANEUnavailable = false
-                        let resampledL = VoiceLabWaveform.resampleLinear(iso.left, fromRate: sr, toRate: self.sampleRate)
-                        let resampledR = VoiceLabWaveform.resampleLinear(iso.right, fromRate: sr, toRate: self.sampleRate)
-                        self.engine.voiceLab.setAuditionIsolatedRaw(left: resampledL, right: resampledR)
-                    } else {
-                        self.voiceLabAuditionANEUnavailable = true
-                        self.engine.voiceLab.setAuditionIsolatedRaw(left: nil, right: nil)
+            let takeKey = selectedTakeID ?? "live"
+            let aneKey = "\(takeKey)|\(Int(sr.rounded()))|\(Int((aneStrength * 100).rounded()))"
+            if cachedANEKey != aneKey {
+                auditionANETask?.cancel()
+                voiceLabAuditionANERendering = true
+                let expectedTakeID = selectedTakeID
+                auditionANETask = Task { [weak self] in
+                    let isoOut = await VoiceLabAuditionRenderer.renderVoiceIsolationPass(
+                        rawL: rawL, rawR: rawR, sampleRate: sr, strength: aneStrength
+                    )
+                    guard !Task.isCancelled, let self = self else { return }
+                    await MainActor.run {
+                        guard self.selectedTakeID == expectedTakeID else { return }
+                        self.voiceLabAuditionANERendering = false
+                        if let iso = isoOut {
+                            self.cachedANEKey = aneKey
+                            self.voiceLabAuditionANEUnavailable = false
+                            let resampledL = VoiceLabWaveform.resampleLinear(iso.left, fromRate: sr, toRate: self.sampleRate)
+                            let resampledR = VoiceLabWaveform.resampleLinear(iso.right, fromRate: sr, toRate: self.sampleRate)
+                            self.engine.voiceLab.setAuditionIsolatedRaw(left: resampledL, right: resampledR)
+                        } else {
+                            self.cachedANEKey = nil
+                            self.voiceLabAuditionANEUnavailable = true
+                            self.engine.voiceLab.setAuditionIsolatedRaw(left: nil, right: nil)
+                        }
                     }
                 }
             }
         }
 
+        let expectedTakeID = selectedTakeID
         auditionRenderTask?.cancel()
         auditionRenderTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            guard !Task.isCancelled else { return }
             let res = await Task.detached(priority: .userInitiated) {
                 VoiceLabAuditionRenderer.renderAudition(
                     rawL: rawL, rawR: rawR, sampleRate: sr, dsp: dsp, buckets: 240, anesApplied: aneEnabled
@@ -1448,6 +1503,7 @@ public final class AppState: ObservableObject {
             }.value
             guard !Task.isCancelled, let self = self else { return }
             await MainActor.run {
+                guard self.selectedTakeID == expectedTakeID else { return }
                 self.voiceLabAuditionWaveform = res.waveform
                 self.voiceLabAuditionMetrics = res.metrics
             }
@@ -1456,24 +1512,28 @@ public final class AppState: ObservableObject {
 
     public func applyAuditionToLiveMic(channelID: String? = nil) {
         let target: ChannelModel?
-        if let cid = channelID {
-            target = channels.first(where: { $0.id == cid })
+        if let cid = channelID, let explicit = channels.first(where: { $0.id == cid && $0.kind.isHardware }) {
+            target = explicit
         } else {
             target = primaryHardwareChannel()
         }
-        guard let ch = target, let idx = channels.firstIndex(where: { $0.id == ch.id }) else { return }
+        guard let ch = target, ch.kind.isHardware, let idx = channels.firstIndex(where: { $0.id == ch.id }) else {
+            voiceLabStatusMessage = "Add a hardware mic channel to apply audition settings."
+            return
+        }
 
         liveMicUndoSnapshot = LiveMicUndoSnapshot(
             channelID: ch.id,
             dsp: ch.dsp,
             voiceIsolationEnabled: ch.voiceIsolationEnabled,
             voiceIsolationStrength: ch.voiceIsolationStrength,
-            presetName: activePresetName
+            presetName: ch.presetName ?? activePresetName
         )
         canUndoLiveMicApply = true
 
-        // Preserve faders, mutes, and monitorTapMode!
+        // Preserve faders, mutes, plugins, and monitorTapMode!
         channels[idx].dsp = voiceLabAuditionDSP
+        channels[idx].presetName = voiceLabAuditionPresetName
         channels[idx].voiceIsolationEnabled = voiceLabAuditionANEEnabled
         channels[idx].voiceIsolationStrength = voiceLabAuditionANEStrength
         activePresetName = voiceLabAuditionPresetName
@@ -1485,6 +1545,7 @@ public final class AppState: ObservableObject {
         guard let snap = liveMicUndoSnapshot,
               let idx = channels.firstIndex(where: { $0.id == snap.channelID }) else { return }
         channels[idx].dsp = snap.dsp
+        channels[idx].presetName = snap.presetName
         channels[idx].voiceIsolationEnabled = snap.voiceIsolationEnabled
         channels[idx].voiceIsolationStrength = snap.voiceIsolationStrength
         activePresetName = snap.presetName
@@ -1635,6 +1696,10 @@ public final class AppState: ObservableObject {
                         let m = self.engine.voiceLab.auditionLiveMeters()
                         self.voiceLabTelemetry.auditionPeakDb = m.peakDb
                         self.voiceLabTelemetry.auditionLufs = m.lufs
+                        self.voiceLabTelemetry.auditionGateGR = m.gateGR
+                        self.voiceLabTelemetry.auditionDeesserGR = m.deesserGR
+                        self.voiceLabTelemetry.auditionCompGR = m.compGR
+                        self.voiceLabTelemetry.auditionLimiterGR = m.limiterGR
                     }
                     if !self.engine.voiceLab.isPlaying {
                         self.voiceLabPlaying = false
@@ -1694,6 +1759,12 @@ public final class AppState: ObservableObject {
         ]
         meters.cpuLoadPercent = 0.13
         meters.xrunCount = 0
+        voiceLabTelemetry.auditionPeakDb = -12.4
+        voiceLabTelemetry.auditionLufs = -16.8
+        voiceLabTelemetry.auditionGateGR = 4.2
+        voiceLabTelemetry.auditionDeesserGR = 1.6
+        voiceLabTelemetry.auditionCompGR = 3.4
+        voiceLabTelemetry.auditionLimiterGR = 0.8
     }
 
     // MARK: - Persistence
@@ -2126,6 +2197,18 @@ public final class AppState: ObservableObject {
             selectedChannelID = channels[idx].id
             return ["ok": true, "channelId": selectedChannelID]
 
+        case "set_mixer_width":
+            if let mode = payload["width"] as? String, mode.lowercased() == "auto" {
+                UserDefaults.standard.set(0.0, forKey: "powerwave.mixerDeckWidth")
+                return ["ok": true, "width": 0.0, "mode": "auto"]
+            }
+            if let w = payload["width"] as? Double {
+                let stored = w <= 0 ? 0.0 : w
+                UserDefaults.standard.set(stored, forKey: "powerwave.mixerDeckWidth")
+                return ["ok": true, "width": stored, "mode": stored == 0 ? "auto" : "manual"]
+            }
+            return ["ok": false, "error": "Expected numeric width or 'auto'"]
+
         case "set_studio_view":
             if payload.keys.contains("expandedStage") {
                 if let stage = payload["expandedStage"] as? String {
@@ -2253,7 +2336,9 @@ private struct LiveXRunRow: View {
 // MARK: - Main Frameless Liquid Glass Window
 public struct MainConsoleView: View {
     @ObservedObject var state: AppState
+    @AppStorage("powerwave.mixerDeckWidth") private var storedMixerDeckWidth: Double = 0
     @State private var showDiagnosticsPopover: Bool = false
+    @State private var firstVisibleLaneIndex: Int = 0
 
     public init(state: AppState) {
         self.state = state
@@ -2286,20 +2371,39 @@ public struct MainConsoleView: View {
                 .fill(Theme.hairline)
                 .frame(height: 0.75)
 
-            // Main Split: Horizontally Scrollable Dual-Mix Mixer Deck + Right Workspace
+            // Main Split: Resizable Dual-Mix Mixer Deck + Right Workspace
             GeometryReader { geo in
-                let deckWidth = min(540, max(440, geo.size.width * 0.46))
+                let laneCount = state.channels.count
+                let bounds = MixerSplitLayout.deckBounds(windowWidth: geo.size.width, laneCount: laneCount)
+                let activeDeckWidth: CGFloat = storedMixerDeckWidth > 0
+                    ? min(bounds.upperBound, max(bounds.lowerBound, CGFloat(storedMixerDeckWidth)))
+                    : MixerSplitLayout.autoDeckWidth(windowWidth: geo.size.width, laneCount: laneCount)
+                let stripWidth = MixerSplitLayout.laneWidth(deckWidth: activeDeckWidth, laneCount: laneCount)
+
                 HStack(spacing: 0) {
-                    mixerDeck
-                        .frame(width: deckWidth)
+                    mixerDeck(deckWidth: activeDeckWidth, stripWidth: stripWidth)
+                        .frame(width: activeDeckWidth)
                         .background(Theme.deckBg)
-                        .overlay(Rectangle().fill(Theme.hairline).frame(width: 0.75), alignment: .trailing)
+                        .focusEffectDisabled()
+
+                    MixerSplitDivider(
+                        activeWidth: activeDeckWidth,
+                        windowWidth: geo.size.width,
+                        laneCount: laneCount,
+                        onDragWidth: { nextWidth in
+                            storedMixerDeckWidth = Double(nextWidth)
+                        },
+                        onResetAuto: {
+                            storedMixerDeckWidth = 0
+                        }
+                    )
 
                     rightWorkspace
-                        .frame(minWidth: 540, maxWidth: .infinity, maxHeight: .infinity)
+                        .frame(minWidth: MixerSplitLayout.minWorkspaceWidth, maxWidth: .infinity, maxHeight: .infinity)
                         .background(Theme.windowBg)
                 }
             }
+            .coordinateSpace(name: "powerwave-console")
 
             Rectangle()
                 .fill(Theme.hairline)
@@ -2308,7 +2412,9 @@ public struct MainConsoleView: View {
             masterFooter
                 .frame(height: 72)
                 .background(Theme.deckBg)
+                .focusEffectDisabled()
         }
+        .tint(Theme.accent)
         .background(Theme.windowBg)
         .background(WindowTrafficLightAligner(headerHeight: 52).frame(width: 0, height: 0))
         .ignoresSafeArea(.container, edges: .top)
@@ -2381,6 +2487,8 @@ public struct MainConsoleView: View {
                         .voxGlass(radius: 12)
                     }
                     .buttonStyle(.plain)
+                    .focusEffectDisabled()
+                    .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .help("Audio engine diagnostics (sample rate, latency, CPU, XRuns)")
                     .popover(isPresented: $showDiagnosticsPopover, arrowEdge: .bottom) {
                         diagnosticsPopover
@@ -2390,6 +2498,7 @@ public struct MainConsoleView: View {
                         GlinkBellButton(store: glinkStore, autoLoadStatus: !state.isStudioPreview)
                             .frame(width: 28, height: 26)
                             .background(Theme.controlSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            .focusEffectDisabled()
                             .help("What's New and My Reports")
                     }
 
@@ -2415,6 +2524,7 @@ public struct MainConsoleView: View {
                             }
                     }
                     .buttonStyle(.plain)
+                    .focusEffectDisabled()
                     .help(driverAttentionTooltip)
                 }
                 .padding(.trailing, 14)
@@ -2426,6 +2536,7 @@ public struct MainConsoleView: View {
                     ForEach(WorkspaceTab.allCases) { tab in
                         let selected = state.selectedWorkspaceTab == tab
                         Button {
+                            NSApp.keyWindow?.makeFirstResponder(nil)
                             state.selectedWorkspaceTab = tab
                         } label: {
                             Text(tab.rawValue)
@@ -2437,8 +2548,11 @@ public struct MainConsoleView: View {
                                     selected ? Theme.controlSurface : Color.clear,
                                     in: Capsule()
                                 )
+                                .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
+                        .focusEffectDisabled()
+                        .contentShape(Capsule())
                         .help(tab == .studio ? "Studio — live spectrum, EQ, smart knobs & 8-stage DSP chain (⌘1)" : "Voice Lab — record takes, scrub waveforms & audition presets (⌘2)")
                     }
                 }
@@ -2447,6 +2561,7 @@ public struct MainConsoleView: View {
             }
         }
         .frame(height: 52)
+        .focusEffectDisabled()
         .background(
             Rectangle()
                 .fill(Theme.deckBg.opacity(0.86))
@@ -2509,33 +2624,118 @@ public struct MainConsoleView: View {
 
     // MARK: - Permanent Dual-Mix Channel Deck
 
-    private var mixerDeck: some View {
-        ScrollView(.horizontal, showsIndicators: true) {
-            HStack(spacing: 6) {
-                ForEach($state.channels) { $ch in
-                    let breakdown = state.engine.latencyBreakdown(forChannel: ch.id, channelModel: ch, bufferFramesOverride: state.bufferFrames)
-                    ChannelStripView(
-                        channel: $ch,
-                        meters: state.meters,
-                        isSelected: state.selectedChannelID == ch.id,
-                        errorMessage: state.channelErrors[ch.id],
-                        latencyMs: breakdown.monitorTotalMs,
-                        skippedPlugins: breakdown.monitorSkippedPlugins,
-                        onSelect: { state.selectedChannelID = ch.id },
-                        onChange: { liveDrag in state.channelDidMutate(ch, liveDrag: liveDrag) },
-                        onDelete: ch.kind.isHardware ? nil : { state.removeChannel(ch.id) },
-                        onUpdateAppGroup: ch.kind.isHardware ? nil : { apps, newName in
-                            state.updateAppTapChannel(channelID: ch.id, apps: apps, name: newName)
-                        }
-                    )
-                }
+    private func mixerDeck(deckWidth: CGFloat, stripWidth: CGFloat) -> some View {
+        let totalLanes = state.channels.count
+        let visibleCount = MixerSplitLayout.visibleLaneCount(deckWidth: deckWidth, laneCount: totalLanes)
+        let hasOverflow = totalLanes > visibleCount
+        let maxStart = max(0, totalLanes - visibleCount)
 
-                AddChannelGhostStrip {
-                    state.showAddApp = true
+        return ScrollViewReader { proxy in
+            VStack(spacing: 0) {
+                // Compact 28pt Mixer Header with count pill, scroll chevrons, and 24x24 + button
+                HStack(spacing: 6) {
+                    Text("Mixer")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(Theme.text1)
+                    VoxMetadataPill("\(totalLanes)", fontSize: 9)
+                    Spacer()
+                    if hasOverflow {
+                        Button {
+                            let target = max(0, min(maxStart, firstVisibleLaneIndex - 1))
+                            firstVisibleLaneIndex = target
+                            if state.channels.indices.contains(target) {
+                                withAnimation(.easeInOut(duration: 0.16)) {
+                                    proxy.scrollTo(state.channels[target].id, anchor: .leading)
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundColor(firstVisibleLaneIndex > 0 ? Theme.text1 : Theme.text2.opacity(0.4))
+                                .frame(width: 22, height: 22)
+                                .background(Theme.controlSurface.opacity(0.55), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .focusEffectDisabled()
+                        .disabled(firstVisibleLaneIndex <= 0)
+                        .help("Previous channel lane")
+
+                        Button {
+                            let target = max(0, min(maxStart, firstVisibleLaneIndex + 1))
+                            firstVisibleLaneIndex = target
+                            if state.channels.indices.contains(target) {
+                                withAnimation(.easeInOut(duration: 0.16)) {
+                                    proxy.scrollTo(state.channels[target].id, anchor: .leading)
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundColor(firstVisibleLaneIndex < maxStart ? Theme.text1 : Theme.text2.opacity(0.4))
+                                .frame(width: 22, height: 22)
+                                .background(Theme.controlSurface.opacity(0.55), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .focusEffectDisabled()
+                        .disabled(firstVisibleLaneIndex >= maxStart)
+                        .help("Next channel lane")
+                    }
+                    Button {
+                        state.showAddApp = true
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(Theme.text0)
+                            .frame(width: 24, height: 24)
+                            .background(Theme.controlSurface, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .focusEffectDisabled()
+                    .help("Add a microphone or multi-app audio group channel")
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 28)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach($state.channels) { $ch in
+                            let breakdown = state.engine.latencyBreakdown(forChannel: ch.id, channelModel: ch, bufferFramesOverride: state.bufferFrames)
+                            ChannelStripView(
+                                channel: $ch,
+                                meters: state.meters,
+                                isSelected: state.selectedChannelID == ch.id,
+                                errorMessage: state.channelErrors[ch.id],
+                                latencyMs: breakdown.monitorTotalMs,
+                                skippedPlugins: breakdown.monitorSkippedPlugins,
+                                stripWidth: stripWidth,
+                                inputDevices: state.inputDevices,
+                                onSelect: { state.selectedChannelID = ch.id },
+                                onChange: { liveDrag in state.channelDidMutate(ch, liveDrag: liveDrag) },
+                                onDelete: ch.kind.isHardware ? nil : { state.removeChannel(ch.id) },
+                                onUpdateAppGroup: ch.kind.isHardware ? nil : { apps, newName in
+                                    state.updateAppTapChannel(channelID: ch.id, apps: apps, name: newName)
+                                },
+                                onRename: { newName in state.renameChannel(ch.id, to: newName) },
+                                onResetFaders: { state.resetChannelFaders(ch.id) },
+                                onChangeMic: ch.kind.isHardware ? { state.showMicPicker = true } : nil
+                            )
+                            .id(ch.id)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.top, 4)
+                    .padding(.bottom, 10)
+                }
+                .clipped()
+            }
+            .onChange(of: state.selectedChannelID) { _, newID in
+                if let idx = state.channels.firstIndex(where: { $0.id == newID }) {
+                    firstVisibleLaneIndex = max(0, min(maxStart, idx))
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        proxy.scrollTo(newID, anchor: .center)
+                    }
                 }
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 10)
         }
     }
 

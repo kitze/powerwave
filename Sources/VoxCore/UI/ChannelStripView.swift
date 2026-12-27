@@ -53,13 +53,20 @@ public struct ChannelStripView: View {
     let errorMessage: String?
     let latencyMs: Double
     let skippedPlugins: [String]
+    let stripWidth: CGFloat
+    let inputDevices: [CoreAudioDeviceInfo]
     let onSelect: () -> Void
     let onChange: (Bool) -> Void
     let onDelete: (() -> Void)?
     let onUpdateAppGroup: (([TappedApp], String) -> Void)?
+    let onRename: ((String) -> Void)?
+    let onResetFaders: (() -> Void)?
+    let onChangeMic: (() -> Void)?
 
     @State private var showRoutingPopover: Bool = false
     @State private var showAppGroupPopover: Bool = false
+    @State private var showRenamePopover: Bool = false
+    @State private var renameDraft: String = ""
 
     public init(
         channel: Binding<ChannelModel>,
@@ -68,10 +75,15 @@ public struct ChannelStripView: View {
         errorMessage: String?,
         latencyMs: Double = 0,
         skippedPlugins: [String] = [],
+        stripWidth: CGFloat = 138,
+        inputDevices: [CoreAudioDeviceInfo] = [],
         onSelect: @escaping () -> Void,
         onChange: @escaping (Bool) -> Void,
         onDelete: (() -> Void)?,
-        onUpdateAppGroup: (([TappedApp], String) -> Void)? = nil
+        onUpdateAppGroup: (([TappedApp], String) -> Void)? = nil,
+        onRename: ((String) -> Void)? = nil,
+        onResetFaders: (() -> Void)? = nil,
+        onChangeMic: (() -> Void)? = nil
     ) {
         self._channel = channel
         self.meters = meters
@@ -79,10 +91,15 @@ public struct ChannelStripView: View {
         self.errorMessage = errorMessage
         self.latencyMs = latencyMs
         self.skippedPlugins = skippedPlugins
+        self.stripWidth = stripWidth
+        self.inputDevices = inputDevices
         self.onSelect = onSelect
         self.onChange = onChange
         self.onDelete = onDelete
         self.onUpdateAppGroup = onUpdateAppGroup
+        self.onRename = onRename
+        self.onResetFaders = onResetFaders
+        self.onChangeMic = onChangeMic
     }
 
     public var body: some View {
@@ -108,15 +125,7 @@ public struct ChannelStripView: View {
                         .foregroundColor(Theme.text0)
                         .lineLimit(1)
                     Spacer(minLength: 2)
-                    if let onDelete = onDelete {
-                        Button(action: onDelete) {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 9, weight: .semibold))
-                                .foregroundColor(Theme.text2)
-                        }
-                        .buttonStyle(.plain)
-                        .help("Remove this channel from the mixer")
-                    } else if errorMessage != nil {
+                    if errorMessage != nil {
                         Circle()
                             .fill(Theme.warning)
                             .frame(width: 6, height: 6)
@@ -158,6 +167,7 @@ public struct ChannelStripView: View {
                         )
                 }
                 .buttonStyle(.plain)
+                .focusEffectDisabled()
                 .frame(width: 26)
                 .help(linkTooltip)
 
@@ -246,6 +256,7 @@ public struct ChannelStripView: View {
                         )
                 }
                 .buttonStyle(.plain)
+                .focusEffectDisabled()
                 .help(channel.mutedMonitor ? "Unmute in your headphones (Monitor bus)" : "Mute in your headphones (Stream stays live)")
 
                 Button(action: {
@@ -262,6 +273,7 @@ public struct ChannelStripView: View {
                         )
                 }
                 .buttonStyle(.plain)
+                .focusEffectDisabled()
                 .help("Solo — monitor only this channel in your headphones")
 
                 Button(action: {
@@ -278,6 +290,7 @@ public struct ChannelStripView: View {
                         )
                 }
                 .buttonStyle(.plain)
+                .focusEffectDisabled()
                 .help(channel.mutedStream ? "Unmute on Stream output" : "Mute on Stream output (you still hear it)")
             }
 
@@ -319,6 +332,7 @@ public struct ChannelStripView: View {
                     }
                     .menuStyle(.borderlessButton)
                     .menuIndicator(.hidden)
+                    .focusEffectDisabled()
                     .fixedSize()
                     .help("Monitor Tap Point — choose what you hear in headphones independently of Stream/MicFX (Raw, DSP Only, ≤5ms FX, or Full)")
                 } else {
@@ -339,6 +353,7 @@ public struct ChannelStripView: View {
                         .background(Theme.controlSurface.opacity(0.75), in: Capsule())
                     }
                     .buttonStyle(.plain)
+                    .focusEffectDisabled()
                     .help("Add or remove apps combined into this channel")
                     .popover(isPresented: $showAppGroupPopover, arrowEdge: .bottom) {
                         AppGroupEditorPopover(
@@ -364,6 +379,7 @@ public struct ChannelStripView: View {
                         .background(Theme.controlSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
                 .buttonStyle(.plain)
+                .focusEffectDisabled()
                 .help("MicFX send routing — level sent to the PowerWave MicFX virtual microphone")
                 .popover(isPresented: $showRoutingPopover, arrowEdge: .bottom) {
                     micFXRoutingPopover
@@ -371,7 +387,7 @@ public struct ChannelStripView: View {
             }
         }
         .padding(9)
-        .frame(width: 138)
+        .frame(width: stripWidth)
         .frame(maxHeight: .infinity)
         .background {
             shape.fill(Theme.raisedSurface)
@@ -383,6 +399,153 @@ public struct ChannelStripView: View {
             shape.strokeBorder(isSelected ? Theme.accent.opacity(0.85) : Theme.hairline, lineWidth: isSelected ? 1.5 : 0.75)
         }
         .contentShape(shape)
+        .popover(isPresented: $showRenamePopover, arrowEdge: .top) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Rename Channel")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(Theme.text0)
+                TextField("Channel Name", text: $renameDraft, onCommit: {
+                    let trimmed = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        onRename?(trimmed)
+                    }
+                    showRenamePopover = false
+                })
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 200)
+                HStack {
+                    Spacer()
+                    Button("Save") {
+                        let trimmed = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty {
+                            onRename?(trimmed)
+                        }
+                        showRenamePopover = false
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(Theme.accent)
+                    .controlSize(.small)
+                    .disabled(renameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .padding(12)
+            .background(Theme.raisedSurface)
+        }
+        .contextMenu {
+            if channel.kind.isHardware {
+                Button("Change Mic…") {
+                    onSelect()
+                    onChangeMic?()
+                }
+                Button("Rename…") {
+                    renameDraft = channel.name
+                    showRenamePopover = true
+                }
+                if case .hardwareInput(let uid, let inputMode) = channel.kind {
+                    Menu("Input") {
+                        if !inputDevices.isEmpty {
+                            ForEach(inputDevices) { dev in
+                                Button {
+                                    channel.kind = .hardwareInput(deviceUID: dev.uid, inputMode: inputMode)
+                                    onChange(false)
+                                } label: {
+                                    if dev.uid == uid {
+                                        Label(dev.name, systemImage: "checkmark")
+                                    } else {
+                                        Text(dev.name)
+                                    }
+                                }
+                            }
+                            Divider()
+                        }
+                        ForEach(HardwareInputMode.allCases) { m in
+                            Button {
+                                channel.kind = .hardwareInput(deviceUID: uid, inputMode: m)
+                                onChange(false)
+                            } label: {
+                                if m == inputMode {
+                                    Label(m.rawValue, systemImage: "checkmark")
+                                } else {
+                                    Text(m.rawValue)
+                                }
+                            }
+                        }
+                    }
+                }
+                Menu("Monitor Tap") {
+                    ForEach(MonitorTapMode.allCases) { mode in
+                        Button {
+                            channel.monitorTapMode = mode
+                            onChange(false)
+                        } label: {
+                            if channel.monitorTapMode == mode {
+                                Label(mode.label, systemImage: "checkmark")
+                            } else {
+                                Text(mode.label)
+                            }
+                        }
+                    }
+                }
+                Button("Routing…") { showRoutingPopover = true }
+            } else {
+                Button("Edit Apps…") {
+                    onSelect()
+                    showAppGroupPopover = true
+                }
+                Button("Rename…") {
+                    renameDraft = channel.name
+                    showRenamePopover = true
+                }
+                Button("Routing…") { showRoutingPopover = true }
+            }
+
+            Divider()
+
+            Button(channel.mutedMonitor ? "Unmute Headphones" : "Mute Headphones") {
+                channel.mutedMonitor.toggle()
+                onChange(false)
+            }
+            Button(channel.mutedStream ? "Unmute Stream" : "Mute Stream") {
+                channel.mutedStream.toggle()
+                onChange(false)
+            }
+            Button(channel.mutedMicFX ? "Unmute MicFX" : "Mute MicFX") {
+                channel.mutedMicFX.toggle()
+                onChange(false)
+            }
+            Button(channel.solo ? "Unsolo" : "Solo") {
+                channel.solo.toggle()
+                onChange(false)
+            }
+
+            Divider()
+
+            Button(channel.linkMonitorStream ? "Unlink Faders" : "Link Faders (Keep Offset)") {
+                channel.setLinkMonitorStream(!channel.linkMonitorStream)
+                onChange(false)
+            }
+            Button("Reset Faders to 0 dB") {
+                if let reset = onResetFaders {
+                    reset()
+                } else {
+                    channel.setVolumeIndependent(1.0, for: .monitor)
+                    channel.setVolumeIndependent(1.0, for: .stream)
+                    channel.linkOffsetDb = 0.0
+                    onChange(false)
+                }
+            }
+            Button(channel.dsp.bypassAll ? "Enable DSP" : "Bypass DSP") {
+                channel.dsp.bypassAll.toggle()
+                onChange(false)
+            }
+
+            if let onDelete = onDelete {
+                Divider()
+                Button("Remove Channel…", role: .destructive) {
+                    onDelete()
+                }
+            }
+        }
     }
 
     private var micFXRoutingPopover: some View {
@@ -465,14 +628,14 @@ public struct ChannelStripView: View {
     }
 }
 
-private struct AppGroupEditorPopover: View {
+public struct AppGroupEditorPopover: View {
     @State private var name: String
     @State private var selectedIDs: Set<String>
     @State private var allApps: [RunningAudioApp] = []
     let initialApps: [TappedApp]
     let onSave: ([TappedApp], String) -> Void
 
-    init(channelName: String, initialApps: [TappedApp], onSave: @escaping ([TappedApp], String) -> Void) {
+    public init(channelName: String, initialApps: [TappedApp], onSave: @escaping ([TappedApp], String) -> Void) {
         self._name = State(initialValue: channelName)
         self._selectedIDs = State(initialValue: Set(initialApps.map(\.bundleID)))
         self.initialApps = initialApps
@@ -493,7 +656,7 @@ private struct AppGroupEditorPopover: View {
         }
     }
 
-    var body: some View {
+    public var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Edit App Group")
                 .font(.system(size: 12, weight: .semibold))
@@ -865,6 +1028,7 @@ public struct MasterBusFooterCell: View {
                         )
                 }
                 .buttonStyle(.plain)
+                .focusEffectDisabled()
                 .help(muted ? "Unmute \(title) master bus" : "Mute \(title) master bus")
             }
 

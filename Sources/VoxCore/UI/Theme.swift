@@ -496,6 +496,7 @@ public struct StudioKnob: View {
                         .monospacedDigit()
                 }
                 .buttonStyle(.plain)
+                .focusEffectDisabled()
                 .popover(isPresented: $showNumericPopover, arrowEdge: .bottom) {
                     VStack(spacing: 8) {
                         Text(label)
@@ -649,6 +650,114 @@ public struct ModuleCard<Content: View>: View {
         .overlay {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(Theme.hairline, lineWidth: 0.75)
+        }
+    }
+}
+
+// MARK: - Resizable Console Split Divider
+
+public struct MixerSplitDivider: View {
+    let activeWidth: CGFloat
+    let windowWidth: CGFloat
+    let laneCount: Int
+    let onDragWidth: (CGFloat) -> Void
+    let onResetAuto: () -> Void
+
+    @State private var isHovering: Bool = false
+    @State private var isDragging: Bool = false
+    @State private var dragStartWidth: CGFloat? = nil
+
+    public init(
+        activeWidth: CGFloat,
+        windowWidth: CGFloat,
+        laneCount: Int,
+        onDragWidth: @escaping (CGFloat) -> Void,
+        onResetAuto: @escaping () -> Void
+    ) {
+        self.activeWidth = activeWidth
+        self.windowWidth = windowWidth
+        self.laneCount = laneCount
+        self.onDragWidth = onDragWidth
+        self.onResetAuto = onResetAuto
+    }
+
+    public var body: some View {
+        ZStack {
+            // 1pt visible hairline separator
+            Rectangle()
+                .fill(Theme.hairline)
+                .frame(width: 1)
+
+            // Drag wash (8pt at 12% ice blue)
+            if isDragging {
+                Rectangle()
+                    .fill(Theme.accent.opacity(0.12))
+                    .frame(width: 8)
+            }
+
+            // 3 x 32 capsule grip
+            Capsule()
+                .fill(isDragging ? Theme.accent : (isHovering ? Theme.accent.opacity(0.65) : Theme.silver.opacity(0.30)))
+                .frame(width: 3, height: 32)
+        }
+        .frame(width: 1)
+        .overlay {
+            // Centered 11pt hit target without stealing layout width
+            Color.clear
+                .frame(width: 11)
+                .frame(maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .onHover { hovering in
+                    isHovering = hovering
+                    if hovering {
+                        NSCursor.resizeLeftRight.push()
+                    } else {
+                        NSCursor.pop()
+                    }
+                }
+                .onTapGesture(count: 2) {
+                    onResetAuto()
+                }
+                .gesture(
+                    DragGesture(minimumDistance: 0, coordinateSpace: .named("powerwave-console"))
+                        .onChanged { value in
+                            if dragStartWidth == nil {
+                                dragStartWidth = activeWidth
+                                isDragging = true
+                            }
+                            let start = dragStartWidth ?? activeWidth
+                            let raw = start + value.translation.width
+                            let snapped = MixerSplitLayout.snapDeckWidth(raw, windowWidth: windowWidth, laneCount: laneCount)
+                            onDragWidth(snapped)
+                        }
+                        .onEnded { _ in
+                            dragStartWidth = nil
+                            isDragging = false
+                        }
+                )
+        }
+        .zIndex(20)
+        .focusable()
+        .focusEffectDisabled()
+        .onKeyPress(.leftArrow) {
+            let step: CGFloat = NSEvent.modifierFlags.contains(.option) ? MixerSplitLayout.laneStride : 8
+            let bounds = MixerSplitLayout.deckBounds(windowWidth: windowWidth, laneCount: laneCount)
+            onDragWidth(max(bounds.lowerBound, activeWidth - step))
+            return .handled
+        }
+        .onKeyPress(.rightArrow) {
+            let step: CGFloat = NSEvent.modifierFlags.contains(.option) ? MixerSplitLayout.laneStride : 8
+            let bounds = MixerSplitLayout.deckBounds(windowWidth: windowWidth, laneCount: laneCount)
+            onDragWidth(min(bounds.upperBound, activeWidth + step))
+            return .handled
+        }
+        .help("Drag to resize mixer deck · Double-click to Auto-fit · Option-Arrow steps one lane")
+        .accessibilityLabel("Resize mixer pane")
+        .onDisappear {
+            if isHovering {
+                NSCursor.pop()
+                isHovering = false
+            }
         }
     }
 }

@@ -117,7 +117,7 @@ final class ChannelRuntime {
             voiceIsolationPlugin?.setFirstParameterNormalized(newModel.voiceIsolationStrength)
             for slot in newModel.fxSlots {
                 if let inst = fxInstances.first(where: { $0.slotID == slot.id }) {
-                    inst.bypassed = slot.bypassed
+                    inst.bypassed = newModel.rackBypassed || slot.bypassed
                 }
             }
         }
@@ -132,7 +132,14 @@ final class ChannelRuntime {
     }
 
     func setFXInstances(_ list: [HostedPluginInstance]) {
-        fxLock.withLock { self.fxInstances = list }
+        fxLock.withLock {
+            for inst in list {
+                if let slot = model.fxSlots.first(where: { $0.id == inst.slotID }) {
+                    inst.bypassed = model.rackBypassed || slot.bypassed
+                }
+            }
+            self.fxInstances = list
+        }
     }
 
     func reorderFXInstances(slotIDs: [String]) {
@@ -672,7 +679,7 @@ public final class VoxAudioEngine {
                     }
                     var loaded: [HostedPluginInstance] = []
                     for s in slotModels {
-                        let inst = HostedPluginInstance(slotID: s.id, info: s.plugin, bypassed: s.bypassed)
+                        let inst = HostedPluginInstance(slotID: s.id, info: s.plugin, bypassed: m.rackBypassed || s.bypassed)
                         inst.onWindowClosed = { [weak self] in self?.onPluginStateChanged?() }
                         if await inst.load(sampleRate: self.sampleRate, maxFrames: max(1024, bufferFrames), stateBase64: s.stateBase64) {
                             loaded.append(inst)
@@ -739,7 +746,7 @@ public final class VoxAudioEngine {
         let rt = stateLock.withLock { runtimes.first { $0.channelID == channelID } }
         guard let rt = rt else { return false }
 
-        let inst = HostedPluginInstance(slotID: slotID, info: plugin, bypassed: false)
+        let inst = HostedPluginInstance(slotID: slotID, info: plugin, bypassed: rt.model.rackBypassed)
         inst.onWindowClosed = { [weak self] in self?.onPluginStateChanged?() }
         guard await inst.load(sampleRate: sampleRate, maxFrames: max(1024, bufferFrames)) else { return false }
         var cur = rt.fxInstances

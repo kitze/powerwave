@@ -426,6 +426,31 @@ public enum VoiceLabAnalyzer {
 /// Captures synchronized stereo Raw (pre-DSP) and Processed (post-DSP/FX) audio
 /// with zero-alloc live waveforms, sample-accurate A/B switching, looping/scrubbing,
 /// and a dedicated real-time `CVoxDSP` live preset re-audition engine.
+public struct VoiceLabAuditionMeters: Equatable {
+    public var peakDb: Float = -96
+    public var lufs: Float = -70
+    public var gateGR: Float = 0
+    public var deesserGR: Float = 0
+    public var compGR: Float = 0
+    public var limiterGR: Float = 0
+
+    public init(
+        peakDb: Float = -96,
+        lufs: Float = -70,
+        gateGR: Float = 0,
+        deesserGR: Float = 0,
+        compGR: Float = 0,
+        limiterGR: Float = 0
+    ) {
+        self.peakDb = peakDb
+        self.lufs = lufs
+        self.gateGR = gateGR
+        self.deesserGR = deesserGR
+        self.compGR = compGR
+        self.limiterGR = limiterGR
+    }
+}
+
 public final class VoiceLabRecorder {
     public enum PlaybackSlot: String, CaseIterable, Identifiable {
         case takeARaw
@@ -560,12 +585,19 @@ public final class VoiceLabRecorder {
         }
     }
 
-    public func auditionLiveMeters() -> (peakDb: Float, lufs: Float) {
+    public func auditionLiveMeters() -> VoiceLabAuditionMeters {
         lock.withLock {
-            guard let dsp = auditionDsp else { return (-96, -70) }
+            guard let dsp = auditionDsp else { return VoiceLabAuditionMeters() }
             var snap = VoxMeterSnapshot()
             vox_dsp_read_meters(dsp, &snap)
-            return (max(snap.output_peak_l_db, snap.output_peak_r_db), snap.momentary_lufs)
+            return VoiceLabAuditionMeters(
+                peakDb: max(snap.output_peak_l_db, snap.output_peak_r_db),
+                lufs: snap.momentary_lufs,
+                gateGR: snap.gate_gr_db,
+                deesserGR: snap.deesser_gr_db,
+                compGR: snap.comp_gr_db,
+                limiterGR: snap.limiter_gr_db
+            )
         }
     }
 

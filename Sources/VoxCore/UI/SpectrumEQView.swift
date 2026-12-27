@@ -108,6 +108,7 @@ public struct SpectrumEQView: View {
     let channelID: String
     let sampleRate: Double
     let height: CGFloat
+    let selectedBandIndex: Binding<Int>?
     let onCommit: () -> Void
 
     @StateObject private var dragState = EQDragState()
@@ -117,7 +118,8 @@ public struct SpectrumEQView: View {
     private let minGainDb: Float = -18.0
     private let maxGainDb: Float = 18.0
 
-    private let gridFreqs: [Float] = [50, 100, 200, 500, 1000, 2000, 5000, 10000]
+    private let fullGridFreqs: [Float] = [50, 100, 200, 500, 1000, 2000, 5000, 10000]
+    private let compactGridFreqs: [Float] = [50, 200, 1000, 5000, 10000]
 
     public init(
         dsp: Binding<DSPSettingsModel>,
@@ -125,6 +127,7 @@ public struct SpectrumEQView: View {
         channelID: String,
         sampleRate: Double = 48000,
         height: CGFloat = 215,
+        selectedBandIndex: Binding<Int>? = nil,
         onCommit: @escaping () -> Void
     ) {
         self._dsp = dsp
@@ -132,6 +135,7 @@ public struct SpectrumEQView: View {
         self.channelID = channelID
         self.sampleRate = sampleRate > 8000 ? sampleRate : 48000
         self.height = height
+        self.selectedBandIndex = selectedBandIndex
         self.onCommit = onCommit
     }
 
@@ -168,6 +172,7 @@ public struct SpectrumEQView: View {
                 let size = geo.size
                 ZStack {
                     Canvas { ctx, sz in
+                        let gridFreqs = sz.width < 480 ? compactGridFreqs : fullGridFreqs
                         for gf in gridFreqs {
                             let x = xForFreq(gf, width: sz.width)
                             var p = Path()
@@ -238,18 +243,26 @@ public struct SpectrumEQView: View {
                         let x = xForFreq(band.freqHz, width: size.width)
                         let y = yForGain(band.gainDb, height: size.height)
                         let isDragging = dragState.draggingBand == idx
+                        let isHighlighted = (selectedBandIndex?.wrappedValue == idx)
+                        let nodeDimmed = dsp.bypassAll || !dsp.eqEnabled || !band.enabled
 
                         ZStack {
+                            if isHighlighted && !nodeDimmed {
+                                Circle()
+                                    .stroke(Theme.accent.opacity(0.65), lineWidth: 1.5)
+                                    .frame(width: 20, height: 20)
+                            }
                             Circle()
-                                .fill(band.enabled ? (isDragging ? Color.white : Theme.accent) : Theme.controlSurface)
+                                .fill(!nodeDimmed ? (isDragging ? Color.white : Theme.accent) : Theme.controlSurface)
                                 .frame(width: isDragging ? 15 : 12, height: isDragging ? 15 : 12)
                                 .overlay(
                                     Circle().stroke(
-                                        band.enabled ? (isDragging ? Theme.accent : Theme.windowBg) : Theme.silver,
+                                        !nodeDimmed ? (isDragging ? Theme.accent : Theme.windowBg) : Theme.silver.opacity(0.55),
                                         lineWidth: isDragging ? 2.0 : 1.5
                                     )
                                 )
                         }
+                        .opacity(nodeDimmed ? 0.55 : 1.0)
                         .frame(width: 28, height: 28)
                         .contentShape(Circle())
                         .position(x: x, y: y)
@@ -258,6 +271,7 @@ public struct SpectrumEQView: View {
                             DragGesture(minimumDistance: 0)
                                 .onChanged { val in
                                     dragState.draggingBand = idx
+                                    selectedBandIndex?.wrappedValue = idx
                                     var updated = dsp
                                     updated.eqEnabled = true
                                     updated.eqBands[idx].enabled = true
@@ -269,6 +283,7 @@ public struct SpectrumEQView: View {
                                 .onEnded { val in
                                     let moved = hypot(val.translation.width, val.translation.height)
                                     dragState.draggingBand = nil
+                                    selectedBandIndex?.wrappedValue = idx
                                     if moved < 4 {
                                         dragState.selectedBand = idx
                                     }
