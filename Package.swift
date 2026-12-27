@@ -13,7 +13,7 @@ let package = Package(
     ],
     dependencies: [
         .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.7.0"),
-        .package(url: "https://github.com/kitze/glink-kit-swift", from: "0.4.0")
+        .package(url: "https://github.com/kitze/glink-kit-swift", from: "0.4.1")
     ],
     targets: [
         .target(
