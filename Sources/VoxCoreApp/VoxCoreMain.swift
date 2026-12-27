@@ -127,6 +127,14 @@ struct VoxCoreApplication: App {
                     }
                 }
             }
+            CommandGroup(after: .help) {
+                if state.glinkStore != nil {
+                    Button("Send Feedback / Report a Bug…") {
+                        showMainConsole()
+                        state.showFeedbackSheet = true
+                    }
+                }
+            }
         }
 
         MenuBarExtra(isInserted: Binding(
@@ -159,6 +167,12 @@ struct VoxCoreApplication: App {
             Divider()
             Button("Show \(windowTitle) Console") {
                 showMainConsole()
+            }
+            if state.glinkStore != nil {
+                Button("Send Feedback / Report a Bug…") {
+                    showMainConsole()
+                    state.showFeedbackSheet = true
+                }
             }
             Button("Settings…") {
                 showMainConsole()

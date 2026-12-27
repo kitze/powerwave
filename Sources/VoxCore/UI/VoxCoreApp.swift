@@ -3,6 +3,7 @@ import AppKit
 import AVFoundation
 import Combine
 import ServiceManagement
+import GlinkKit
 
 /// Dedicated high-frequency telemetry publisher so root AppState never triggers
 /// full-tree SwiftUI rebuilds on meter ticks.
@@ -27,6 +28,7 @@ public enum SettingsTab: String, CaseIterable, Identifiable {
     case driver = "Driver"
     case integrations = "Integrations"
     case voiceLab = "Voice Lab"
+    case reports = "My Reports"
 
     public var id: String { rawValue }
 
@@ -37,6 +39,7 @@ public enum SettingsTab: String, CaseIterable, Identifiable {
         case "driver", "hal": return .driver
         case "integrations", "mcp", "freedeck": return .integrations
         case "voicelab", "voice_lab", "voice lab": return .voiceLab
+        case "reports", "my_reports", "my reports", "feedback": return .reports
         default: return nil
         }
     }
@@ -129,7 +132,9 @@ public final class AppState: ObservableObject {
     @Published public var showPluginBrowser: Bool = false
     @Published public var showAddApp: Bool = false
     @Published public var showSettings: Bool = false
+    @Published public var showFeedbackSheet: Bool = false
     @Published public var selectedSettingsTab: SettingsTab = .general
+    public private(set) var glinkStore: GlinkStore? = nil
     @Published public var updateCheckStatus: UpdateCheckStatus = .idle
     @Published public var showMicPicker: Bool = false
     @Published public var showOnboarding: Bool = false
@@ -262,6 +267,35 @@ public final class AppState: ObservableObject {
 
         if isStudioPreview {
             applyStudioPreviewHardwareAndChannels()
+        }
+
+        if let intakeKey = GlinkFeedbackService.resolveIntakeKey(),
+           let cfg = GlinkFeedbackService.makeConfiguration(
+               intakeKey: intakeKey,
+               diagnosticsProvider: { [weak self] in
+                   await MainActor.run {
+                       guard let self else { return nil }
+                       let rig = self.channels.first(where: { $0.kind.isHardware })?.name
+                       let drv: String
+                       switch self.driverStatus {
+                       case .upToDate(let v): drv = "v\(v.display) live"
+                       case .updateAvailable(let inst, let bundled): drv = "v\(inst.display) (update v\(bundled.display) available)"
+                       case .installedNotLoaded(let v): drv = "v\(v.display) installed, not loaded"
+                       case .notInstalled: drv = "not installed"
+                       }
+                       return GlinkFeedbackService.formatDiagnostics(
+                           appVersion: VoxCoreStorage.appVersion,
+                           sampleRate: self.sampleRate,
+                           bufferFrames: self.bufferFrames,
+                           latencyMs: self.latencyMs,
+                           driverSummary: drv,
+                           channelCount: self.channels.count,
+                           detectedRig: rig
+                       )
+                   }
+               }
+           ) {
+            self.glinkStore = GlinkStore(configuration: cfg)
         }
 
         if startEngineAndServer {
@@ -2136,6 +2170,7 @@ public final class AppState: ObservableObject {
                 selectedSettingsTab = tab
             }
             showSettings = (sheet == "settings")
+            showFeedbackSheet = (sheet == "feedback" || sheet == "report")
             showMicPicker = (sheet == "micpicker" || sheet == "mics")
             showAddApp = (sheet == "addapp" || sheet == "apps")
             showOnboarding = (sheet == "onboarding" || sheet == "setup")
@@ -2170,6 +2205,7 @@ public final class AppState: ObservableObject {
                     selectedSettingsTab = tab
                 }
                 showSettings = (sheet == "settings")
+                showFeedbackSheet = (sheet == "feedback" || sheet == "report")
                 showMicPicker = (sheet == "micpicker" || sheet == "mics")
                 showAddApp = (sheet == "addapp" || sheet == "apps")
                 showOnboarding = (sheet == "onboarding" || sheet == "setup")
@@ -2287,6 +2323,12 @@ public struct MainConsoleView: View {
         .sheet(isPresented: $state.showSettings) {
             SettingsSheet(state: state)
         }
+        .sheet(isPresented: $state.showFeedbackSheet) {
+            if let store = state.glinkStore {
+                GlinkReportSheet(store: store, includeDiagnosticsByDefault: false)
+                    .preferredColorScheme(.dark)
+            }
+        }
         .sheet(isPresented: $state.showMicPicker) {
             MicPickerSheet(state: state, channelID: state.selectedChannelID)
         }
@@ -2342,6 +2384,13 @@ public struct MainConsoleView: View {
                     .help("Audio engine diagnostics (sample rate, latency, CPU, XRuns)")
                     .popover(isPresented: $showDiagnosticsPopover, arrowEdge: .bottom) {
                         diagnosticsPopover
+                    }
+
+                    if let glinkStore = state.glinkStore {
+                        GlinkBellButton(store: glinkStore, autoLoadStatus: !state.isStudioPreview)
+                            .frame(width: 28, height: 26)
+                            .background(Theme.controlSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            .help("What's New and My Reports")
                     }
 
                     Button {

@@ -12,7 +12,8 @@ let package = Package(
         .executable(name: "powerwave-mcp", targets: ["VoxCoreMCP"])
     ],
     dependencies: [
-        .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.7.0")
+        .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.7.0"),
+        .package(url: "https://github.com/kitze/glink-kit-swift", from: "0.4.0")
     ],
     targets: [
         .target(
@@ -39,7 +40,11 @@ let package = Package(
         ),
         .target(
             name: "VoxCoreCore",
-            dependencies: ["CVoxDSP", "CVST3Host"],
+            dependencies: [
+                "CVoxDSP",
+                "CVST3Host",
+                .product(name: "GlinkKit", package: "glink-kit-swift")
+            ],
             path: "Sources/VoxCore",
             resources: [
                 .copy("Resources/Mics"),

@@ -433,4 +433,49 @@ final class PersistenceAndConfigTests: XCTestCase {
         XCTAssertEqual(remaining.map(\.snapshot.label), ["Take 3", "Take 2"])
         XCTAssertEqual(store.readIndexEntries().count, 2)
     }
+
+    func testGlinkFeedbackConfigAndReportsTabMapping() throws {
+        XCTAssertEqual(SettingsTab.from(actionKey: "reports"), .reports)
+        XCTAssertEqual(SettingsTab.from(actionKey: "my_reports"), .reports)
+        XCTAssertEqual(SettingsTab.from(actionKey: "My Reports"), .reports)
+        XCTAssertEqual(SettingsTab.from(actionKey: "feedback"), .reports)
+
+        XCTAssertNil(GlinkFeedbackService.makeConfiguration(intakeKey: nil))
+        XCTAssertNil(GlinkFeedbackService.makeConfiguration(intakeKey: "   "))
+
+        let stableCfg = try XCTUnwrap(
+            GlinkFeedbackService.makeConfiguration(
+                intakeKey: "gl_intake_test_0123456789",
+                isDevBuild: false,
+                appVersion: "1.4.1"
+            )
+        )
+        XCTAssertTrue(stableCfg.isIntake)
+        XCTAssertEqual(stableCfg.channelSlug, "stable")
+
+        let devCfg = try XCTUnwrap(
+            GlinkFeedbackService.makeConfiguration(
+                intakeKey: "gl_intake_test_0123456789",
+                isDevBuild: true,
+                appVersion: "1.4.1-dev"
+            )
+        )
+        XCTAssertTrue(devCfg.isIntake)
+        XCTAssertEqual(devCfg.channelSlug, "beta")
+
+        let diag = GlinkFeedbackService.formatDiagnostics(
+            appVersion: "1.4.1",
+            sampleRate: 48000,
+            bufferFrames: 64,
+            latencyMs: 3.67,
+            driverSummary: "v1.4.1 live",
+            channelCount: 3,
+            detectedRig: "SM7B Mic"
+        )
+        XCTAssertTrue(diag.contains("48 kHz"))
+        XCTAssertTrue(diag.contains("64 frames"))
+        XCTAssertTrue(diag.contains("3.67 ms"))
+        XCTAssertTrue(diag.contains("v1.4.1 live"))
+        XCTAssertFalse(diag.contains("gl_intake_"))
+    }
 }

@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import GlinkKit
 
 private final class SettingsUIState: ObservableObject {
     @Published var driverStatusMessage: String? = nil
@@ -71,19 +72,25 @@ public struct SettingsSheet: View {
             settingsHeader
             Rectangle().frame(height: 0.75).foregroundColor(Theme.hairline)
 
-            Form {
-                switch state.selectedSettingsTab {
-                case .general: generalTab
-                case .audio: audioTab
-                case .driver: driverTab
-                case .integrations: integrationsTab
-                case .voiceLab: voiceLabTab
+            if state.selectedSettingsTab == .reports {
+                reportsTab
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                Form {
+                    switch state.selectedSettingsTab {
+                    case .general: generalTab
+                    case .audio: audioTab
+                    case .driver: driverTab
+                    case .integrations: integrationsTab
+                    case .voiceLab: voiceLabTab
+                    case .reports: EmptyView()
+                    }
                 }
+                .formStyle(.grouped)
+                .scrollContentBackground(.hidden)
             }
-            .formStyle(.grouped)
-            .scrollContentBackground(.hidden)
         }
-        .frame(width: 640, height: 540)
+        .frame(width: 680, height: 560)
         .background(Theme.windowBg)
         .preferredColorScheme(.dark)
         .onAppear {
@@ -176,6 +183,39 @@ public struct SettingsSheet: View {
         .padding(.top, 14)
         .padding(.bottom, 12)
         .background(Theme.deckBg)
+    }
+
+    // MARK: - My Reports (GlinkKit 0.4.0)
+
+    @ViewBuilder
+    private var reportsTab: some View {
+        if let store = state.glinkStore {
+            GlinkMyReportsView(store: store, includeDiagnosticsByDefault: false)
+                .background(Theme.windowBg)
+        } else {
+            VStack(spacing: 12) {
+                Image(systemName: "tray")
+                    .font(.system(size: 28, weight: .light))
+                    .foregroundColor(Theme.text2)
+                Text("My Reports")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(Theme.text0)
+                Text("In-app reporting is enabled in official PowerWave builds.")
+                    .font(.system(size: 12))
+                    .foregroundColor(Theme.text2)
+                    .multilineTextAlignment(.center)
+                Button("Open GitHub Issues") {
+                    if let url = URL(string: "https://github.com/kitze/powerwave/issues") {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(Theme.accent)
+            }
+            .padding(24)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Theme.windowBg)
+        }
     }
 
     // MARK: - General

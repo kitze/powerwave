@@ -145,13 +145,24 @@ if [ -f "$root/Assets/app-icon.png" ]; then
     test -s "$app/Contents/Resources/AppIcon.icns" || die "failed to generate AppIcon.icns"
 fi
 
+glink_intake_key="${POWERWAVE_GLINK_INTAKE_KEY:-}"
+if [ -z "$glink_intake_key" ]; then
+    for cand in "$HOME/.config/powerwave-release/glink-intake.key" "$HOME/.local/state/glink-intake/voxcore.key"; do
+        if [ -f "$cand" ]; then
+            glink_intake_key="$(tr -d '[:space:]' < "$cand")"
+            break
+        fi
+    done
+fi
+
 source_commit="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
-echo "build-release: writing Info.plist (bundle=$bundle_id, dev=$is_dev, feed=${feed_url:-none})..."
-python3 - "$app" "$version" "$bundle_id" "$app_name" "$feed_url" "$sparkle_pub" "$source_commit" "$is_dev" <<'PY'
-import plistlib, sys
+echo "build-release: writing Info.plist (bundle=$bundle_id, dev=$is_dev, feed=${feed_url:-none}, glink=$( [ -n "$glink_intake_key" ] && echo yes || echo no ))..."
+POWERWAVE_GLINK_INTAKE_KEY="$glink_intake_key" python3 - "$app" "$version" "$bundle_id" "$app_name" "$feed_url" "$sparkle_pub" "$source_commit" "$is_dev" <<'PY'
+import os, plistlib, sys
 from pathlib import Path
 
 app, version, bundle_id, app_name, feed_url, sparkle_pub, source_commit, is_dev = sys.argv[1:]
+glink_intake_key = os.environ.get("POWERWAVE_GLINK_INTAKE_KEY", "").strip()
 
 plist = {
     "CFBundleDevelopmentRegion": "en",
@@ -184,6 +195,9 @@ if is_dev != "1" and feed_url:
     plist["SUAllowsAutomaticUpdates"] = False
     plist["SUAutomaticallyUpdate"] = False
     plist["SUVerifyUpdateBeforeExtraction"] = True
+
+if glink_intake_key:
+    plist["GlinkIntakeKey"] = glink_intake_key
 
 Path(app, "Contents/Info.plist").write_bytes(plistlib.dumps(plist))
 PY
