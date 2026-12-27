@@ -428,7 +428,8 @@ public struct VoiceLabHistoryView: View {
                     emptyState
                 }
             }
-            .padding(12)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
         }
     }
 
@@ -522,9 +523,9 @@ public struct VoiceLabHistoryView: View {
                 loopEnabled: state.voiceLabLoopEnabled,
                 loopStart: state.voiceLabLoopStart,
                 loopEnd: state.voiceLabLoopEnd,
+                height: 50,
                 onSeek: { state.seekVoiceLab(toFraction: $0) }
             )
-            .frame(height: 56)
 
             ScrubbableWaveformLane(
                 label: lowerLabel,
@@ -536,9 +537,9 @@ public struct VoiceLabHistoryView: View {
                 loopEnabled: state.voiceLabLoopEnabled,
                 loopStart: state.voiceLabLoopStart,
                 loopEnd: state.voiceLabLoopEnd,
+                height: 50,
                 onSeek: { state.seekVoiceLab(toFraction: $0) }
             )
-            .frame(height: 56)
         }
     }
 
@@ -722,7 +723,7 @@ public struct VoiceLabHistoryView: View {
             metricRow(isAudition ? "Audition" : "Processed", m: activeMetrics, color: Theme.metadata)
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.vertical, 6)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Theme.raisedSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 0.75))

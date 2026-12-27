@@ -319,16 +319,16 @@ public struct ChannelStripView: View {
                             Text("Skips: \(skippedPlugins.joined(separator: ", "))")
                         }
                     } label: {
-                        HStack(spacing: 4) {
-                            Text(tapButtonLabel(channel.monitorTapMode))
-                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 8, weight: .semibold))
-                        }
-                        .foregroundColor(Theme.metadata)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3.5)
-                        .background(Theme.controlSurface, in: Capsule())
+                        (Text(tapButtonLabel(channel.monitorTapMode))
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .foregroundColor(Theme.metadata)
+                         + Text(" ")
+                         + Text(Image(systemName: "chevron.down"))
+                            .font(.system(size: 8, weight: .semibold))
+                            .foregroundColor(Theme.metadata))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3.5)
+                            .background(Theme.controlSurface, in: Capsule())
                     }
                     .menuStyle(.borderlessButton)
                     .menuIndicator(.hidden)

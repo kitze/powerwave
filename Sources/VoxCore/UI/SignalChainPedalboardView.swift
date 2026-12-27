@@ -1043,18 +1043,17 @@ public struct SignalChainPedalboardView: View {
                             }
                         }
                     } label: {
-                        HStack(spacing: 2) {
-                            Text(dsp.eqBands[safeIdx].name)
-                                .font(.system(size: 9.5, weight: .semibold))
-                                .foregroundColor(Theme.text0)
-                                .lineLimit(1)
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 7, weight: .semibold))
-                                .foregroundColor(Theme.text2)
-                        }
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 3)
-                        .background(Theme.recessedTrack, in: Capsule())
+                        (Text(dsp.eqBands[safeIdx].name)
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundColor(Theme.text0)
+                         + Text(" ")
+                         + Text(Image(systemName: "chevron.down"))
+                            .font(.system(size: 7.5, weight: .semibold))
+                            .foregroundColor(Theme.text2))
+                            .lineLimit(1)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .background(Theme.recessedTrack, in: Capsule())
                     }
                     .menuStyle(.borderlessButton)
                     .menuIndicator(.hidden)

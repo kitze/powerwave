@@ -10,14 +10,17 @@ private struct LiveLevelHeader: View {
         let m = meters.channelMeters[channelID] ?? MeterData()
         HStack(spacing: compact ? 6 : 10) {
             Text(m.inputPeakL <= -90 ? "IN --" : String(format: "IN %.1f", m.inputPeakL))
-                .font(Theme.mono10).foregroundColor(Theme.text1)
-                .frame(width: compact ? 48 : 56, alignment: .trailing)
+                .font(.system(size: compact ? 9.5 : 10, weight: .medium, design: .monospaced))
+                .foregroundColor(Theme.text1)
+                .fixedSize()
             Text(m.outputPeakL <= -90 ? "OUT --" : String(format: "OUT %.1f", m.outputPeakL))
-                .font(Theme.mono10).foregroundColor(m.clipped ? Theme.danger : Theme.text1)
-                .frame(width: compact ? 54 : 62, alignment: .trailing)
+                .font(.system(size: compact ? 9.5 : 10, weight: .medium, design: .monospaced))
+                .foregroundColor(m.clipped ? Theme.danger : Theme.text1)
+                .fixedSize()
             Text(m.lufs <= -69 ? "-- LUFS" : String(format: "%.1f LUFS", m.lufs))
-                .font(Theme.mono10).foregroundColor(Theme.text1)
-                .frame(width: compact ? 60 : 68, alignment: .trailing)
+                .font(.system(size: compact ? 9.5 : 10, weight: .medium, design: .monospaced))
+                .foregroundColor(Theme.text1)
+                .fixedSize()
         }
         .monospacedDigit()
     }
@@ -415,19 +418,20 @@ public struct VoiceStudioView: View {
                 showSavePresetPopover = true
             }
         } label: {
-            HStack(spacing: 4) {
+            Group {
                 if iconOnly {
                     Image(systemName: "slider.horizontal.3")
                         .font(.system(size: 11, weight: .medium))
                         .foregroundColor(Theme.text0)
                 } else {
-                    Text(displayedName)
+                    (Text(displayedName)
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundColor(channel.presetName == nil && !channel.kind.isHardware ? Theme.text2 : Theme.text0)
-                        .lineLimit(1)
-                    Image(systemName: "chevron.down")
+                     + Text(" ")
+                     + Text(Image(systemName: "chevron.down"))
                         .font(.system(size: 8.5, weight: .semibold))
-                        .foregroundColor(Theme.text2)
+                        .foregroundColor(Theme.text2))
+                        .lineLimit(1)
                 }
             }
             .padding(.horizontal, iconOnly ? 8 : 9)

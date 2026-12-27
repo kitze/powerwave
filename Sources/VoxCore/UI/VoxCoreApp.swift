@@ -346,6 +346,11 @@ public final class AppState: ObservableObject {
 
         let crisp = SM7BPresets.all[1]
         activePresetName = crisp.name
+        voiceLabAuditionPresetName = crisp.name
+        voiceLabAuditionDSP = crisp.dsp
+        voiceLabAuditionANEEnabled = true
+        voiceLabAuditionANEStrength = 0.896
+        engine.voiceLab.prepareAuditionEngine(sampleRate: sampleRate, dsp: crisp.dsp)
 
         var mic = ChannelModel(
             id: "mic-1",

@@ -169,6 +169,7 @@ public struct ScrubbableWaveformLane: View {
     let loopEnabled: Bool
     let loopStart: Double
     let loopEnd: Double
+    let height: CGFloat
     let onSeek: (Double) -> Void
 
     public init(
@@ -181,6 +182,7 @@ public struct ScrubbableWaveformLane: View {
         loopEnabled: Bool,
         loopStart: Double,
         loopEnd: Double,
+        height: CGFloat = 70,
         onSeek: @escaping (Double) -> Void
     ) {
         self.label = label
@@ -192,6 +194,7 @@ public struct ScrubbableWaveformLane: View {
         self.loopEnabled = loopEnabled
         self.loopStart = loopStart
         self.loopEnd = loopEnd
+        self.height = height
         self.onSeek = onSeek
     }
 
@@ -234,7 +237,7 @@ public struct ScrubbableWaveformLane: View {
                     }
             )
         }
-        .frame(height: 70)
+        .frame(height: height)
         .clipShape(shape)
         .overlay(shape.strokeBorder(Theme.hairline, lineWidth: 0.75))
         .help("Click or drag anywhere along the \(label.lowercased()) waveform to scrub playback")
