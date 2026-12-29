@@ -174,19 +174,19 @@ Apple Silicon native (**macOS 15+**), ~30 MB RAM, **3.7 ms Monitor latency** at 
 
 [**Website**](https://kitze.io/p/powerwave) · [**Download macOS DMG (Apple Silicon)**](https://releaseflow.net/kitze/powerwave/download/darwin?arch=arm64) · [**Releases & Appcast**](https://releaseflow.net/kitze/powerwave)
 
-![PowerWave Studio — frameless Liquid Glass × GarageBand mixer at 48 kHz / 3.7 ms with Shure SM7B, Scarlett 4i4, live FFT spectrum, and Voice Isolation](docs/screenshots/studio.png)
+![PowerWave Studio — resizable split mixer at 48 kHz / 3.7 ms with Shure SM7B, Scarlett 4i4, live FFT spectrum, and machined-graphite 8-pedal Pedalboard](docs/screenshots/studio.png)
 
 ## Screenshots
 
 <table>
   <tr>
     <td width="50%" valign="top">
-      <img src="docs/screenshots/chain.png" alt="PowerWave 8-Stage Signal Chain with pro-audio glyphs, live GR meters, expanded Compressor, and active AU/VST3 plugin slots"><br>
-      <strong>8-Stage Signal Chain</strong> — collapsible DSP stages with pro-audio glyphs, live GR meters, and AU/VST3 slots.
+      <img src="docs/screenshots/chain.png" alt="PowerWave 8-Pedal Pedalboard with stomp-switch bypass per stage and Compressor Inspector Drawer open"><br>
+      <strong>8-Pedal Pedalboard &amp; Inspector Drawer</strong> — stomp-box bypass per stage; click any pedal to inspect and dial every parameter.
     </td>
     <td width="50%" valign="top">
-      <img src="docs/screenshots/voicelab.png" alt="PowerWave Voice Lab with persistent 24-bit WAV takes, synchronized dual waveforms, and live preset auditioning"><br>
-      <strong>Voice Lab</strong> — persistent 24-bit WAV takes, synchronized dual waveforms, and live preset auditioning.
+      <img src="docs/screenshots/voicelab.png" alt="PowerWave Voice Lab with persistent 24-bit WAV takes, synchronized dual waveforms, and full-chain Pedalboard live preset auditioning"><br>
+      <strong>Voice Lab</strong> — persistent 24-bit WAV takes, synchronized dual waveforms, and full-chain Pedalboard live preset auditioning.
     </td>
   </tr>
   <tr>
@@ -213,7 +213,7 @@ Apple Silicon native (**macOS 15+**), ~30 MB RAM, **3.7 ms Monitor latency** at 
 ## Highlights
 
 - **Liquid Glass × GarageBand UI (`Studio · Voice Lab`)**
-  Frameless dark graphite console with unified `Studio` and `Voice Lab` tabs, a permanently visible horizontally scrollable dual-mix channel deck, and a rightmost dashed `+ Add Channel` lane.
+  Frameless dark graphite console with unified `Studio` and `Voice Lab` tabs, a **draggable split divider** between the horizontally scrollable dual-mix mixer deck and Studio/Voice Lab workspace, a `+` channel picker in the mixer header, and **right-click context menus on every channel strip** (`Edit Apps…`, Mute, Solo, Link, Monitor Tap Mode, Delete).
 - **Wave Link-Style Dual Mix Controls (Headphones vs Stream)**
   Independent **Monitor (Headphones)** and **Stream** faders and mutes per channel with **relative-delta Link/Unlink** — linking locks the dB offset between your ears and your audience instead of snapping both faders equal.
 - **Per-Channel Monitor Tap Modes**
@@ -228,22 +228,22 @@ Apple Silicon native (**macOS 15+**), ~30 MB RAM, **3.7 ms Monitor latency** at 
   - `1.0 ms` lookahead true-peak brickwall Limiter (**ClipGuard**)
   - ITU-R BS.1770 K-weighted LUFS, true peak (dBTP), and RMS metering
   - Adaptive PI clock-drift SPSC ring buffer (`vox_ring_read_add_adaptive`) for multi-clock stability across USB mics, wireless headphones, and virtual HAL outputs
-- **8-Stage Signal Chain with Pro-Audio Glyphs**
-  Voice Isolation, Input & HPF, Noise Gate, 4-Band EQ, De-Esser, Compressor, ClipGuard Limiter, and AU/VST3 insert slots — all collapsible right under the live spectrum and 5 smart knobs.
+- **Machined-Graphite 8-Pedal Pedalboard & Single Inspector Drawer**
+  `Isolation`, `Input · HPF`, `Gate`, `EQ`, `De-Esser`, `Comp`, `ClipGuard`, and `AU / VST3` — tactile stomp-switch bypass per stage, live GR meters, single-click Inspector Drawer (`Esc` to close), global Rack Bypass, and honest Pass-Through mode on app strips.
 - **40 Transparent Hardware Cutouts & 3-Step Setup Wizard**
   Bundled studio-rendered transparent RGBA PNGs (`4.8 MB`) covering **20 popular microphones** and **20 audio interfaces** (10 Focusrite + 10 creator/studio interfaces), with USB/CoreAudio auto-detection, a Studio Rig Hero card (`Mic → Interface`), and a 3-step first-run **Setup Rig** wizard with live mic check and HAL driver check.
 - **Multi-App CoreAudio Process Taps**
   Combine multiple apps into a single mixer strip (e.g., `Music` = Spotify + Apple Music, `Comms` = Discord + Zoom + Slack) using `CATapDescription(stereoMixdownOfProcesses:)` with real macOS app icons.
 - **Audio Unit (`.component`) & VST3 (`.vst3`) Hosting**
   Hosts Apple **`AUSoundIsolation`** (`aufx/vois/appl`), Elgato Marketplace AUs, and third-party AU/VST3 plugins with native Cocoa editor windows and persisted `fullState` / `IBStream` snapshots.
-- **Voice Lab — Persistent Takes & Live Preset Auditioning**
-  Every take saves automatically to `~/Library/Application Support/PowerWave/TestRecordings/<timestamp>_<id>/` as synchronized 24-bit stereo PCM `raw.wav`, `processed.wav`, and `snapshot.json`. Inspect synchronized dual waveforms, scrub and loop playback, re-audition saved `raw.wav` takes live through different presets, and apply to your live mic with one-click Undo.
+- **Voice Lab — Persistent Takes & Full-Chain Pedalboard Auditioning**
+  Every take saves automatically to `~/Library/Application Support/PowerWave/TestRecordings/<timestamp>_<id>/` as synchronized 24-bit stereo PCM `raw.wav`, `processed.wav`, and `snapshot.json`. Inspect synchronized dual waveforms, scrub and loop playback, re-audition saved `raw.wav` takes live through the full Pedalboard chain and presets, and apply hardware settings to your live mic with one-click Undo.
 - **Custom CoreAudio HAL Virtual Audio Driver (`driver/`)**
   Full-duplex in-`coreaudiod` virtual devices exposing **`PowerWave MicFX`** and **`PowerWave Stream`**, with bundled version checking and privileged install/update/uninstall from Settings (`⌘,`) or `./Scripts/install-driver.sh`.
 - **50-Tool MCP Server & Local Control API**
   Streamable HTTP MCP endpoint at `http://127.0.0.1:48955/mcp` (always authenticated via Bearer token stored with mode `0600` at `~/Library/Application Support/PowerWave/mcp-token`) plus the bundled **`powerwave-mcp`** stdio bridge and local REST/WebSocket control server (`127.0.0.1:48955`) for Stream Deck / Freedeck integration.
-- **5-Tab Settings (`⌘,`) & Sparkle 2 Auto-Updates**
-  Dedicated `General · Audio · Driver · Integrations · Voice Lab` tabs with `32`–`512` buffer sizing, MCP token copy/rotation, Voice Lab retention, and signed Sparkle 2 updates via ReleaseFlow.
+- **6-Tab Settings (`⌘,`) & Sparkle 2 Auto-Updates**
+  Dedicated `General · Audio · Driver · Integrations · Voice Lab · My Reports` tabs with `32`–`512` buffer sizing, MCP token copy/rotation, Voice Lab retention, built-in GlinkKit bug/feature reporting with drag-and-drop image/video uploads, and signed Sparkle 2 updates via ReleaseFlow.
 
 ---
 
@@ -282,7 +282,7 @@ swift test
 ./Scripts/install-driver.sh
 
 # Build a packaged release (add --ad-hoc / --skip-notarize for local builds)
-./Scripts/build-release.sh ./build/release --version 1.4.0 --ad-hoc
+./Scripts/build-release.sh ./build/release --version 1.5.0 --ad-hoc
 ```
 
 Dev builds (`--dev`) stay completely isolated from Stable:
